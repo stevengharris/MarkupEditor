@@ -42413,7 +42413,7 @@ class LinkView {
  */
 class ImageView {
     constructor(node, view, getPos) {
-        this.resizableImage = new ResizableImage(node, getPos());
+        this.resizableImage = new ResizableImage(node, getPos);
         this.dom = this.resizableImage.imageContainer;
     }
     
@@ -42444,13 +42444,15 @@ class ImageView {
  */
 class ResizableImage {
     
-    constructor(node, pos) {
-        this._pos = pos;                    // How to find node in view.state.doc
+    constructor(node, getPos) {
+        this._getPos = getPos;              // Returns where the node is now in view.state.doc
         this._minImageSize = 18;             // Large enough for visibility and for the handles to display properly
         this._imageElement = this.imageElementFrom(node);
         this._imageContainer = this.containerFor(this.imageElement);
         this._startDimensions = this.dimensionsFrom(this.imageElement);
+        this._fullDimensions = this._startDimensions;   // The width/height attributes when resizing started
         this._startEvent = null;            // The ev that was passed to startResize
+        this._startClasses = null;          // The classes of the element the resize started on
         this._startDx = -1;                 // Delta x between the two touches for pinching; -1 = not pinching
         this._startDy = -1;                 // Delta y between the two touches for pinching; -1 = not pinching
         this._touchCache = [];              // Touches that are active, max 2, min 0
@@ -42512,12 +42514,14 @@ class ResizableImage {
      */
     imageResized() {
         const view = activeView();
+        const pos = this._getPos();
+        if (pos === undefined) return       // The node is no longer in the document
         const {width, height} = this.currentDimensions;
         const transaction = view.state.tr
-            .setNodeAttribute(this._pos, 'width', width)
-            .setNodeAttribute(this._pos, 'height', height);
+            .setNodeAttribute(pos, 'width', width)
+            .setNodeAttribute(pos, 'height', height);
         // Reselect the node again, so it ends like it started - selected
-        transaction.setSelection(new NodeSelection(transaction.doc.resolve(this._pos)));
+        transaction.setSelection(new NodeSelection(transaction.doc.resolve(pos)));
         view.dispatch(transaction);
     };
 
@@ -42626,6 +42630,47 @@ class ResizableImage {
         const height = parseInt(imageElement.getAttribute('height'));
         return {width: width, height: height};
     };
+
+    /**
+     * Capture the dimensions to resize from. CSS can display the image narrower than its
+     * width attribute, in which case resizing is measured from the displayed size so
+     * that it has a visible effect.
+     */
+    captureStartDimensions() {
+        const full = this.dimensionsFrom(this._imageElement);
+        const displayedWidth = this._imageElement.clientWidth;      // Zero if not laid out
+        this._fullDimensions = full;
+        if (displayedWidth > 0 && displayedWidth < full.width) {
+            const height = Math.round(displayedWidth * full.height / full.width);
+            this._startDimensions = {width: displayedWidth, height: height};
+        } else {
+            this._startDimensions = full;
+        }    };
+
+    /**
+     * Scale the imageElement by dx or dy, whichever is larger, keeping its proportions.
+     *
+     * An image displayed narrower than its width attribute cannot be made to look larger,
+     * so its dimensions are left as they were.
+     * @param {number} dx   The change in width.
+     * @param {number} dy   The change in height.
+     */
+    scaleBy(dx, dy) {
+        const w0 = this._startDimensions.width;
+        const h0 = this._startDimensions.height;
+        const full = this._fullDimensions;
+        const ratio = full.width / full.height;
+        let width, height;
+        if (Math.abs(dy) > Math.abs(dx)) {
+            height = Math.max(h0 + dy, this._minImageSize);
+            width = Math.floor(height * ratio);
+        } else {
+            width = Math.max(w0 + dx, this._minImageSize);
+            height = Math.floor(width / ratio);
+        }        if ((w0 < full.width) && (width >= w0)) ({width, height} = full);
+        this._imageElement.setAttribute('width', width);
+        this._imageElement.setAttribute('height', height);
+    };
     
     /**
      * Add touch event listeners to support pinch resizing.
@@ -42660,6 +42705,8 @@ class ResizableImage {
         // The event can trigger on imageContainer and its contents, including spans and imageElement.
         if (this._startEvent) return;   // We are already resizing
         this._startEvent = ev;          // Track the event that kicked things off
+        // Read now: in a shadow root, ev.target no longer names the handle after dispatch.
+        this._startClasses = ev.target.classList;
 
         //TODO: Avoid selecting text while resizing.
         // Setting webkitUserSelect to 'none' used to help when the style could be applied to 
@@ -42670,7 +42717,7 @@ class ResizableImage {
         // Use document to receive events even when cursor goes outside of the imageContainer
         activeDocument().addEventListener('mousemove', this.resizing = this.resizing.bind(this));
         activeDocument().addEventListener('mouseup', this.endResize = this.endResize.bind(this));
-        this._startDimensions = this.dimensionsFrom(this.imageElement);
+        this.captureStartDimensions();
     };
     
     /**
@@ -42705,7 +42752,7 @@ class ResizableImage {
         const y = ev.clientY;
         const x0 = ev0.clientX;
         const y0 = ev0.clientY;
-        const classList = ev0.target.classList;
+        const classList = this._startClasses;
         let dx, dy;
         if (classList.contains('resize-handle-nw')) {
             dx = x0 - x;
@@ -42724,19 +42771,7 @@ class ResizableImage {
             dx = x - x0;
             dy = y0 - y;
         }
-        const scaleH = Math.abs(dy) > Math.abs(dx);
-        const w0 = this._startDimensions.width;
-        const h0 = this._startDimensions.height;
-        const ratio = w0 / h0;
-        let width, height;
-        if (scaleH) {
-            height = Math.max(h0 + dy, this._minImageSize);
-            width = Math.floor(height * ratio);
-        } else {
-            width = Math.max(w0 + dx, this._minImageSize);
-            height = Math.floor(width / ratio);
-        }        this._imageElement.setAttribute('width', width);
-        this._imageElement.setAttribute('height', height);
+        this.scaleBy(dx, dy);
     };
     
     /**
@@ -42844,7 +42879,7 @@ class ResizableImage {
             const touchStartCache = this._touchStartCache;
             this._startDx = Math.abs(touchStartCache[0].pageX - touchStartCache[1].pageX);
             this._startDy = Math.abs(touchStartCache[0].pageY - touchStartCache[1].pageY);
-            this._startDimensions = this.dimensionsFrom(this._imageElement);
+            this.captureStartDimensions();
         }    };
 
     /**
@@ -42864,19 +42899,7 @@ class ResizableImage {
         const currentDy = Math.abs(y1 - y0);
         const dx = currentDx - this._startDx;
         const dy = currentDy - this._startDy;
-        const scaleH = Math.abs(dy) > Math.abs(dx);
-        const w0 = this._startDimensions.width;
-        const h0 = this._startDimensions.height;
-        const ratio = w0 / h0;
-        let width, height;
-        if (scaleH) {
-            height = Math.max(h0 + dy, this._minImageSize);
-            width = Math.floor(height * ratio);
-        } else {
-            width = Math.max(w0 + dx, this._minImageSize);
-            height = Math.floor(width / ratio);
-        }        this._imageElement.setAttribute('width', width);
-        this._imageElement.setAttribute('height', height);
+        this.scaleBy(dx, dy);
     };
     
     /**
