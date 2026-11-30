@@ -36597,6 +36597,7 @@ function modifyImageCommand(src, alt) {
                 .setNodeAttribute(imagePos, 'src', src)
                 .setNodeAttribute(imagePos, 'alt', alt);
             view.dispatch(transaction);
+            stateChanged(view);
             return true
         } else {
             return false
@@ -42507,7 +42508,7 @@ class ResizableImage {
 
     /**
      * Update the image size for the node in a transaction so that the resizing 
-     * can be undone.
+     * can be undone, and report the change. Nothing happens if the size is unchanged.
      * 
      * Note that after the transaction is dispatched, the ImageView is recreated, 
      * and `imageLoaded` gets called again.
@@ -42517,12 +42518,15 @@ class ResizableImage {
         const pos = this._getPos();
         if (pos === undefined) return       // The node is no longer in the document
         const {width, height} = this.currentDimensions;
+        const {attrs} = view.state.doc.nodeAt(pos);
+        if ((width === parseInt(attrs.width)) && (height === parseInt(attrs.height))) return
         const transaction = view.state.tr
             .setNodeAttribute(pos, 'width', width)
             .setNodeAttribute(pos, 'height', height);
         // Reselect the node again, so it ends like it started - selected
         transaction.setSelection(new NodeSelection(transaction.doc.resolve(pos)));
         view.dispatch(transaction);
+        stateChanged(view);
     };
 
     /**
