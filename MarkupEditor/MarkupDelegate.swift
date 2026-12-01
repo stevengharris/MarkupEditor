@@ -168,6 +168,11 @@ public protocol MarkupDelegate {
     /// The toolbar really should be re-enabled.
     func markupDeactivateSearch(_ view: MarkupWKWebView)
     
+    #if os(macOS) && !targetEnvironment(macCatalyst)
+    /// The `view` is about to show its context `menu` for the `event`. Change the menu's items to customize it.
+    func markupWillOpenContextMenu(_ view: MarkupWKWebView, menu: NSMenu, event: NSEvent)
+    #endif
+    
 }
 
 extension MarkupDelegate {
@@ -421,5 +426,10 @@ extension MarkupDelegate {
     public func markupDeactivateSearch(_ view: MarkupWKWebView) {
         MarkupEditor.searchActive.value = false
     }
+    
+    #if os(macOS) && !targetEnvironment(macCatalyst)
+    /// By default, the context menu is left as it is.
+    public func markupWillOpenContextMenu(_ view: MarkupWKWebView, menu: NSMenu, event: NSEvent) {}
+    #endif
     
 }

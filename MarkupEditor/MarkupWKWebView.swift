@@ -762,6 +762,12 @@ public class MarkupWKWebView: WKWebView, ObservableObject {
     }
     
     #if os(macOS) && !targetEnvironment(macCatalyst)
+    /// Let the markupDelegate change the context menu before it is shown.
+    public override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        markupDelegate?.markupWillOpenContextMenu(self, menu: menu, event: event)
+    }
+
     @objc public func openLinkDialogFromMenu() {
         guard NSApp.currentEvent?.type != .keyDown else { return }
         executeJavaScript("MU.openLinkDialog()")
