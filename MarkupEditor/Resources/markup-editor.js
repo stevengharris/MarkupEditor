@@ -33290,10 +33290,12 @@ var HighlightJS = /*@__PURE__*/getDefaultExportFromCjs(commonExports);
  * @returns {boolean}
  */
 function isRecognizedLanguage(name) {
-    let codeviews = getPlugins('codeview');
-    let isCodeViewLanguage = codeviews.filter(plugin => plugin.name === name).length > 0;
+    const normalized = (name ?? '').trim().toLowerCase();
+    if (!normalized) { return false }
+    const isCodeViewLanguage = getPlugins('codeview')
+        .some(plugin => plugin.name?.trim().toLowerCase() === normalized);
     if (isCodeViewLanguage) { return true }
-    return !!HighlightJS.getLanguage((name ?? '').trim())
+    return !!HighlightJS.getLanguage(normalized)
 }
 
 /**
