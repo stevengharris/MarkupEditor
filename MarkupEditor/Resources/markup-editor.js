@@ -34556,6 +34556,29 @@ function _toggleFormat(type) {
     let command = toggleFormatCommand(type);
     return command(view.state, view.dispatch, view)
 }
+/**
+ * Return whether a link can be added at the selection, which it cannot in a code block.
+ *
+ * @ignore
+ * @param {EditorState} state
+ * @returns {boolean}
+ */
+function linkApplies(state) {
+    return toggleMark(state.schema.marks.link)(state)
+}
+
+/**
+ * Return whether an image can be inserted at the selection, which it cannot in a code block.
+ *
+ * @ignore
+ * @param {EditorState} state
+ * @returns {boolean}
+ */
+function imageApplies(state) {
+    const {$from, $to} = state.selection;
+    return $from.parent.canReplaceWith($from.index(), $to.index(), state.schema.nodes.image)
+}
+
 function toggleFormatCommand(type) {
     let commandAdapter = (viewState, dispatch, view) => {
         let state = view?.state ?? viewState;
@@ -34582,13 +34605,15 @@ function toggleFormatCommand(type) {
             case 'SUP':
                 toggle = toggleMark(state.schema.marks.sup);
                 break;
-        }        if (toggle && view) {
+        }        if (!toggle) return false
+        if (view) {
             toggle(state, view.dispatch);
             stateChanged(view);
             return true
-        } else {
-            return toggle
         }
+        // With no view this is a check of whether the command applies, as the toolbar makes to enable a
+        // button, so say so rather than return the command, which is always truthy.
+        return toggle(state, dispatch)
     };
     return commandAdapter
 }
@@ -36193,6 +36218,7 @@ function insertLink$1(url) {
 }
 function insertLinkCommand(url) {
     const commandAdapter = (state, dispatch, view) => {
+        if (!linkApplies(state)) return false;
         const selection = state.selection;
         const linkMark = state.schema.marks.link.create({ href: url });
         const transaction = state.tr;
@@ -36560,6 +36586,7 @@ function insertImage$1(src, alt) {
 }
 function insertImageCommand(src, alt) {
     const commandAdapter = (state, dispatch, view) => {
+        if (!imageApplies(view.state)) return false
         const imageNode = view.state.schema.nodes.image.create({src: src, alt: alt});
         const transaction = view.state.tr.replaceSelectionWith(imageNode, true);
         view.dispatch(transaction);
@@ -39409,7 +39436,7 @@ class LinkItem extends DialogItem {
     let icons = config.toolbar.icons;
     let help = config.toolbar.help;
     let options = {
-      enable: () => { return true }, // Always enabled because it is presented modally
+      enable: (state) => { return linkApplies(state) },
       active: (state) => { return markActive(state, state.schema.marks.link) },
       title: help.link + keyString('link', keymap),
       icon: icons.link
@@ -39419,9 +39446,9 @@ class LinkItem extends DialogItem {
     // `markupInsertLink` method, passing the `state`, `dispatch`, and `view` like any 
     // other command. Otherwise, we use the default dialog.
     if ((this.config.behavior.insertLink) && (this.config.delegate?.markupInsertLink)) {
-      this.command = this.config.delegate.markupInsertLink;
+      this.command = guarded(linkApplies, this.config.delegate.markupInsertLink);
     } else {
-      this.command = this.openDialog.bind(this);
+      this.command = guarded(linkApplies, this.openDialog.bind(this));
     }
     this.item = cmdItem(this.command, options);
 
@@ -40067,6 +40094,18 @@ function codeLanguageSubmenu(config, label) {
 }
 
 /**
+ * Return a command that does nothing, and reports so, unless `applies` is true for the state.
+ *
+ * The toolbar disables an item whose command does not apply, but a keymap or a call to the
+ * command by name does not consult that.
+ *
+ * @private
+ */
+function guarded(applies, command) {
+  return (state, dispatch, view) => applies(state) ? command(state, dispatch, view) : false
+}
+
+/**
  * Represents the image MenuItem in the toolbar, which opens the image dialog and maintains its state.
  * Requires commands={getImageAttributes, insertImageCommand, modifyImageCommand, getSelectionRect}
  *
@@ -40079,7 +40118,7 @@ class ImageItem extends DialogItem {
     let icons = config.toolbar.icons;
     let help = config.toolbar.help;
     let options = {
-      enable: () => { return true }, // Always enabled because it is presented modally
+      enable: (state) => { return imageApplies(state) },
       active: (state) => { return getImageAttributes(state).src  },
       title: help.image + keyString('image', config.keymap),
       icon: icons.image
@@ -40089,9 +40128,9 @@ class ImageItem extends DialogItem {
     // `markupInsertImage` method, passing the `state`, `dispatch`, and `view` like any 
     // other command. Otherwise, we use the default dialog.
     if ((config.behavior.insertImage) && (config.delegate?.markupInsertImage)) {
-      this.command = config.delegate.markupInsertImage;
+      this.command = guarded(imageApplies, config.delegate.markupInsertImage);
     } else {
-      this.command = this.openDialog.bind(this);
+      this.command = guarded(imageApplies, this.openDialog.bind(this));
     }
 
     this.item = cmdItem(this.command, options);
@@ -42299,7 +42338,7 @@ function toggleSearch() {
 function openLinkDialog() {
   let linkItem = new LinkItem(activeConfig());
   let view = toolbarView.editorView;
-  linkItem.openDialog(view.state, view.dispatch, view);
+  if (linkApplies(view.state)) linkItem.openDialog(view.state, view.dispatch, view);
 }
 
 /**
@@ -42308,7 +42347,7 @@ function openLinkDialog() {
 function openImageDialog() {
   let imageItem = new ImageItem(activeConfig());
   let view = toolbarView.editorView;
-  imageItem.openDialog(view.state, view.dispatch, view);
+  if (imageApplies(view.state)) imageItem.openDialog(view.state, view.dispatch, view);
 }
 
 /**
