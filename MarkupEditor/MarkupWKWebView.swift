@@ -2020,9 +2020,11 @@ public class MarkupWKWebView: WKWebView, ObservableObject {
         selectionState.cols = stateDictionary["cols"] as? Int ?? 0
         selectionState.row = stateDictionary["row"] as? Int ?? 0
         selectionState.col = stateDictionary["col"] as? Int ?? 0
-        // Undo/redo
-        selectionState.canUndo = stateDictionary["canundo"] as? Bool ?? false
-        selectionState.canRedo = stateDictionary["canredo"] as? Bool ?? false
+        // Commands that do not apply. Undo and redo are unavailable when the state does not say.
+        let disabled = stateDictionary["disabled"] as? [String]
+        selectionState.disabledCommands = Set(disabled ?? [])
+        selectionState.canUndo = disabled.map { !$0.contains("undo") } ?? false
+        selectionState.canRedo = disabled.map { !$0.contains("redo") } ?? false
         if let rawValue = stateDictionary["border"] as? String {
             selectionState.border = TableBorder(rawValue: rawValue) ?? .cell
         } else {
@@ -2537,7 +2539,35 @@ extension MarkupWKWebView: NSMenuItemValidation {
         case #selector(redoFromMenu(_:)):
             return selectionState.canRedo
         default:
-            return true
+            guard let command = Self.commandName(for: menuItem.action) else { return true }
+            return selectionState.isEnabled(command)
+        }
+    }
+
+    /// The name `MU.getSelectionState` uses for the command a menu item's action performs, if it reports one.
+    private static func commandName(for action: Selector?) -> String? {
+        switch action {
+        case #selector(bold): "bold"
+        case #selector(italic): "italic"
+        case #selector(underline): "underline"
+        case #selector(code): "code"
+        case #selector(strike): "strikethrough"
+        case #selector(subscriptText): "subscript"
+        case #selector(superscript): "superscript"
+        case #selector(openLinkDialogFromMenu): "link"
+        case #selector(pStyle): "p"
+        case #selector(h1Style): "h1"
+        case #selector(h2Style): "h2"
+        case #selector(h3Style): "h3"
+        case #selector(h4Style): "h4"
+        case #selector(h5Style): "h5"
+        case #selector(h6Style): "h6"
+        case #selector(preStyle): "pre"
+        case #selector(bullets): "bullet"
+        case #selector(numbers): "number"
+        case #selector(indentFromMenu): "indent"
+        case #selector(outdentFromMenu): "outdent"
+        default: nil
         }
     }
 }

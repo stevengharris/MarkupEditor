@@ -47,6 +47,8 @@ public class SelectionState: @unchecked Sendable, ObservableObject, Identifiable
     // Undo/redo
     @Published public var canUndo: Bool = false
     @Published public var canRedo: Bool = false
+    /// The names of the commands that do not apply at the selection, as reported by `MU.getSelectionState`.
+    @Published public var disabledCommands: Set<String> = []
     // Formats
     @Published public var bold: Bool = false
     @Published public var italic: Bool = false
@@ -134,6 +136,9 @@ public class SelectionState: @unchecked Sendable, ObservableObject, Identifiable
 
     public init() {}
 
+    /// Return whether the command named by its keymap action, such as `"bold"` or `"outdent"`, applies at the selection.
+    public func isEnabled(_ command: String) -> Bool { !disabledCommands.contains(command) }
+
     public func reset(from selectionState: SelectionState?) {
         selection = selectionState?.selection
         selrect = selectionState?.selrect               // rect containing the selection if selected
@@ -158,6 +163,7 @@ public class SelectionState: @unchecked Sendable, ObservableObject, Identifiable
         border = selectionState?.border ?? .cell        // TableBorder for selected table
         canUndo = selectionState?.canUndo ?? false      // Whether undo is available
         canRedo = selectionState?.canRedo ?? false      // Whether redo is available
+        disabledCommands = selectionState?.disabledCommands ?? []   // Commands that do not apply at the selection
         style = selectionState?.style ?? StyleContext.Undefined
         list = selectionState?.list ?? ListContext.Undefined
         li = selectionState?.li ?? false
