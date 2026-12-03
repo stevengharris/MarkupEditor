@@ -15211,6 +15211,7 @@ let baseNodes = OrderedMap.from({
   // string.
   image: {
     inline: true,
+    draggable: true,
     attrs: {
       src: {},
       alt: {default: null},
@@ -34232,6 +34233,47 @@ function focus() {
     activeView().focus();
 }
 /**
+ * Return the document position under the viewport point (`x`, `y`), or null if the point
+ * is not over the document.
+ *
+ * @param   {EditorView}  view  The view to look in.
+ * @param   {number}      x     Viewport (client) x coordinate in CSS pixels.
+ * @param   {number}      y     Viewport (client) y coordinate in CSS pixels.
+ * @returns {number | null}
+ * @ignore
+ */
+function selectionPosAtPoint(view, x, y) {
+    const hit = view.posAtCoords({ left: x, top: y });
+    return hit ? hit.pos : null
+}
+
+/**
+ * Put a caret at the position under the viewport point (`x`, `y`) in `view`. Returns true
+ * if the caret moved, false (leaving the selection alone) if the point is neither over nor below the document.
+ * @ignore
+ */
+function moveSelectionToPoint(view, x, y) {
+    let pos = selectionPosAtPoint(view, x, y);
+    // Below the content, such as in the blank space of a short or empty document, means the end.
+    if (pos === null && y > view.dom.getBoundingClientRect().bottom) pos = view.state.doc.content.size;
+    if (pos === null) return false
+    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(pos))));
+    return true
+}
+
+/**
+ * Put a caret at the position under the viewport point (`x`, `y`), such as where something
+ * was dropped. Returns true if the caret moved.
+ *
+ * @param   {number}  x  Viewport (client) x coordinate in CSS pixels.
+ * @param   {number}  y  Viewport (client) y coordinate in CSS pixels.
+ * @returns {boolean}
+ */
+function setSelectionAtPoint(x, y) {
+    return moveSelectionToPoint(activeView(), x, y)
+}
+
+/**
  * Reset the selection to the beginning of the document.
  */
 function resetSelection() {
@@ -43668,6 +43710,7 @@ class MarkupEditor {
                 'focus': () => { setTimeout(() => focused(target)); },
                 'blur': () => { setTimeout(() => blurred(target)); },
                 'cut': () => { setTimeout(() => { callbackInput(target); }, 0); },
+                'drop': () => { setTimeout(() => { callbackInput(target); }, 0); },
                 'click': (view, event) => {
                     const altKey = event.altKey;
                     // Plain click on a link: LinkView's own listener already decided what
@@ -43846,6 +43889,7 @@ const MU = {
     removeDiv,
     reportError,
     resetSelection,
+    setSelectionAtPoint,
     savedDataImage,
     schema,
     searchFor,

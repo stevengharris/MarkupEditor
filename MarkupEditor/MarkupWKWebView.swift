@@ -314,7 +314,7 @@ public class MarkupWKWebView: WKWebView, ObservableObject {
     func focus(handler: (()->Void)? = nil) {
         executeJavaScript("MU.focus()") { result, error in
             if let error {
-                Logger.webview.error("focus error: \(error)")
+                Logger.webview.error("focus error: \(error.localizedDescription)")
                 self.hasFocus = false
             } else {
                 self.hasFocus = true
@@ -2528,6 +2528,81 @@ extension MarkupWKWebView {
 #endif
 
 //MARK: Menu validation (macOS)
+
+#if os(macOS)
+extension MarkupWKWebView {
+
+    /// Place the caret at `point`, in CSS pixels from the top-left of the view.
+    public func moveSelection(toPoint point: CGPoint, handler: ((Bool)->Void)? = nil) {
+        executeJavaScript("MU.setSelectionAtPoint(\(point.x), \(point.y))") { result, error in
+            if let error { Logger.webview.error("Error moving selection to point: \(error)") }
+            handler?(result as? Bool ?? false)
+        }
+    }
+
+    /// `point` in the view's coordinates as CSS pixels, which is what JavaScript expects.
+    public func cssPoint(forViewPoint point: CGPoint) -> CGPoint {
+        let y = isFlipped ? point.y : bounds.height - point.y
+        return CGPoint(x: point.x / pageZoom, y: y / pageZoom)
+    }
+
+    /// Whether the delegate accepts the first of the dragged `urls`.
+    public func canDropFiles(urls: [URL]) -> Bool {
+        guard let url = urls.first else { return false }
+        return markupDelegate?.markupCanDrop(self, fileURL: url) ?? false
+    }
+
+    /// Offer the first of the dropped `urls` to the delegate. `point` is in CSS pixels.
+    public func handleFileDrop(urls: [URL], at point: CGPoint) -> Bool {
+        guard let url = urls.first, canDropFiles(urls: urls) else { return false }
+        return markupDelegate?.markupDrop(self, fileURL: url, at: point) ?? false
+    }
+
+    // An accepted file drag is also sent to super so the page receives dragover and shows the drop cursor. The drop
+    // itself is never forwarded, so WebKit does not handle it. Drags that start in this view are left to WebKit.
+    private func fileURLs(in draggingInfo: NSDraggingInfo) -> [URL] {
+        if draggingInfo.draggingSource as? MarkupWKWebView === self { return [] }
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return draggingInfo.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] ?? []
+    }
+
+    /// The drag operation to report for files being dragged over the view: copy if the delegate accepts them, none otherwise.
+    public func fileDragOperation(urls: [URL]) -> NSDragOperation {
+        canDropFiles(urls: urls) ? .copy : []
+    }
+
+    public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let urls = fileURLs(in: sender)
+        guard !urls.isEmpty else { return super.draggingEntered(sender) }
+        let operation = fileDragOperation(urls: urls)
+        if !operation.isEmpty { _ = super.draggingEntered(sender) }
+        return operation
+    }
+
+    public override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let urls = fileURLs(in: sender)
+        guard !urls.isEmpty else { return super.draggingUpdated(sender) }
+        let operation = fileDragOperation(urls: urls)
+        if !operation.isEmpty { _ = super.draggingUpdated(sender) }
+        return operation
+    }
+
+    public override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let urls = fileURLs(in: sender)
+        guard !urls.isEmpty else { return super.prepareForDragOperation(sender) }
+        return canDropFiles(urls: urls)
+    }
+
+    public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let urls = fileURLs(in: sender)
+        guard !urls.isEmpty else { return super.performDragOperation(sender) }
+        // The drop is not forwarded, so tell the page the drag is over to clear the drop cursor.
+        super.draggingExited(sender)
+        let point = cssPoint(forViewPoint: convert(sender.draggingLocation, from: nil))
+        return handleFileDrop(urls: urls, at: point)
+    }
+}
+#endif
 
 #if os(macOS)
 extension MarkupWKWebView: NSMenuItemValidation {

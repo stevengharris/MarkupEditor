@@ -141,6 +141,16 @@ public protocol MarkupDelegate {
     func markupDropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession)
     #endif
     
+    #if os(macOS)
+    /// Respond whether a file dragged onto the view can be dropped. Only the first file of a drag is considered.
+    /// Return false to refuse the drag so no drop cursor shows.
+    func markupCanDrop(_ view: MarkupWKWebView, fileURL: URL) -> Bool
+
+    /// The file at `fileURL` was dropped on the view. `point` is where it was dropped, in CSS pixels from the
+    /// top-left of the view. Return true if the drop was handled.
+    func markupDrop(_ view: MarkupWKWebView, fileURL: URL, at point: CGPoint) -> Bool
+    #endif
+
     /// An error occurred on the JavaScript side
     func markupError(code: String, message: String, info: String?, alert: Bool)
     
@@ -353,6 +363,14 @@ extension MarkupDelegate {
     public func markupDropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {}
     #endif
     
+    #if os(macOS)
+    /// By default, dropped files are refused.
+    public func markupCanDrop(_ view: MarkupWKWebView, fileURL: URL) -> Bool { false }
+
+    /// By default, dropped files are not handled.
+    public func markupDrop(_ view: MarkupWKWebView, fileURL: URL, at point: CGPoint) -> Bool { false }
+    #endif
+
     /// By default, log when an error occurs on the JavaScript side of the MarkupEditor.
     ///
     /// Most errors are internal and should never occur. See MUError in markup.js for details. The value of alert can be used to filter out
