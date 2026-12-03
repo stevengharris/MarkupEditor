@@ -198,6 +198,7 @@
 				SharedTest/HtmlTestPage.swift,
 				SharedTest/HtmlTestSuite.swift,
 				SwiftTests/ContextMenu.swift,
+				SwiftTests/FileDrop.swift,
 				SwiftTests/PasteImage.swift,
 			);
 			target = AAF142B72F4A29F9006A0241 /* SwiftTests */;
