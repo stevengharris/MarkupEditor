@@ -2545,7 +2545,7 @@ extension MarkupWKWebView: NSMenuItemValidation {
     }
 
     /// The name `MU.getSelectionState` uses for the command a menu item's action performs, if it reports one.
-    private static func commandName(for action: Selector?) -> String? {
+    public static func commandName(for action: Selector?) -> String? {
         switch action {
         case #selector(bold): "bold"
         case #selector(italic): "italic"

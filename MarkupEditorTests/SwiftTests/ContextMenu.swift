@@ -116,5 +116,13 @@ final class MenuValidation: MarkupDelegate {
         await select("<pre><code>le|t x</code></pre>")
         #expect(isEnabled(#selector(MarkupWKWebView.zoomIn(_:))))
     }
+
+    @Test("Menu actions are named as the editor names their commands")
+    func commandNames() {
+        #expect(MarkupWKWebView.commandName(for: NSSelectorFromString("bold")) == "bold")
+        #expect(MarkupWKWebView.commandName(for: NSSelectorFromString("outdentFromMenu")) == "outdent")
+        #expect(MarkupWKWebView.commandName(for: #selector(MarkupWKWebView.zoomIn(_:))) == nil)
+        #expect(MarkupWKWebView.commandName(for: nil) == nil)
+    }
 }
 #endif
