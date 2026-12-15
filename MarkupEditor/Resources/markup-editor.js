@@ -33457,7 +33457,7 @@ function handleShiftEnter() {
  */
 function handleDelete() {
     const view = activeView();
-    const imageAttributes = _getImageAttributes();
+    const imageAttributes = _imageInRange(view.state)?.node.attrs ?? {};
     if (imageAttributes.src) {
         let messageDict = { 'messageType': 'deletedImage', 'src': imageAttributes.src, 'divId': (selectedID() ?? '') };
         _callback(JSON.stringify(messageDict));
@@ -35650,17 +35650,38 @@ function getLinkAttributes() {
             return {href: linkMarks[0].attrs.href, link: image.attrs.alt ?? ''};
         }    }    return {};
 }
-function _selectedImageNode(state) {
+/**
+ * The image node when exactly one image is in the selection range, and where it is, otherwise null.
+ *
+ * @ignore
+ * @param {EditorState} state
+ * @returns {{node: Node, pos: number}|null}
+ */
+function _imageInRange(state) {
     const {from, to} = state.selection;
-    let image = null;
+    let found = null;
     let count = 0;
-    state.doc.nodesBetween(from, to, node => {
+    state.doc.nodesBetween(from, to, (node, pos) => {
         if (node.type === state.schema.nodes.image) {
-            image = node;
+            found = {node, pos};
             count++;
         }
     });
-    return (count === 1) ? image : null
+    return (count === 1) ? found : null
+}
+
+/**
+ * The image node when the selection is that image and nothing else, otherwise null.
+ *
+ * @ignore
+ * @param {EditorState} state
+ * @returns {Node|null}
+ */
+function _selectedImageNode(state) {
+    const found = _imageInRange(state);
+    if (!found) return null
+    const {from, to} = state.selection;
+    return (from === found.pos && to === found.pos + found.node.nodeSize) ? found.node : null
 }
 
 function _getImageAttributes() {
@@ -35669,21 +35690,29 @@ function _getImageAttributes() {
 }
 
 /**
- * Return the image attributes at the selection
- * @returns {object}   An Object whose properties are the image attributes (like src, alt, width, height, scale) at the selection.
+ * Return the image attributes when the selection is an image and nothing else.
+ * @returns {object}   An Object whose properties are the image attributes (like src, alt, width, height, scale) of the selected image.
  */
 function getImageAttributes(state) {
-    const selection = state.selection;
-    const selectedNodes = [];
-    state.doc.nodesBetween(selection.from, selection.to, node => {
-        if (node.type === state.schema.nodes.image)  {
-            selectedNodes.push(node);
-            return false;
-        }        return true;
-    });
-    const selectedNode = (selectedNodes.length === 1) && selectedNodes[0];
-    return selectedNode ? selectedNode.attrs : {};
+    return _selectedImageNode(state)?.attrs ?? {};
 }
+/**
+ * Whether the whole selection is within a single table, including a selection of the table itself.
+ *
+ * @ignore
+ * @param {EditorState} state
+ * @returns {boolean}
+ */
+function _selectionInOneTable(state) {
+    const {selection} = state;
+    const table = state.schema.nodes.table;
+    if (selection.node?.type === table) return true;
+    const {$from, to} = selection;
+    for (let depth = $from.depth; depth > 0; depth--) {
+        if ($from.node(depth).type === table) return to <= $from.end(depth);
+    }    return false;
+}
+
 /**
  * If the selection is inside a table, populate attributes with the information
  * about the table and what is selected in it.
@@ -35700,6 +35729,7 @@ function _getTableAttributes(state) {
     const selection = viewState.selection;
     const nodeTypes = viewState.schema.nodes;
     const attributes = {};
+    if (!_selectionInOneTable(viewState)) return attributes;
     viewState.doc.nodesBetween(selection.from, selection.to, (node, pos) => {
         let $pos = viewState.doc.resolve(pos);
         switch (node.type) {
@@ -36351,6 +36381,17 @@ function addLinkMark(transaction, state, linkMark) {
     }    if (state.selection.empty) return false;
     state.selection.ranges.forEach(range => transaction.addMark(range.$from.pos, range.$to.pos, linkMark));
     return true;
+}
+
+/**
+ * Whether the whole selection is within one link, for the link button's active state.
+ *
+ * @ignore
+ * @param {EditorState} state
+ * @returns {boolean}
+ */
+function linkActive(state) {
+    return linkRangeAt(state) !== null;
 }
 
 /**
@@ -39529,7 +39570,7 @@ class LinkItem extends DialogItem {
     let help = config.toolbar.help;
     let options = {
       enable: (state) => { return linkApplies(state) },
-      active: (state) => { return markActive(state, state.schema.marks.link) },
+      active: (state) => { return linkActive(state) },
       title: help.link + keyString('link', keymap),
       icon: icons.link
     };
@@ -43784,9 +43825,10 @@ class MarkupEditor {
         const divType = view.state.schema.nodes.div;
         const range = $anchor.blockRange($head);
         // Find the divs that the anchor and head reside in.
-        // Both, one, or none can be null.
-        const fromDiv = outermostOfTypeAt(divType, range.$from);
-        const toDiv = outermostOfTypeAt(divType, range.$to);
+        // Both, one, or none can be null. There is no range for a caret between
+        // top-level blocks, such as after a table that ends the document.
+        const fromDiv = range ? outermostOfTypeAt(divType, range.$from) : null;
+        const toDiv = range ? outermostOfTypeAt(divType, range.$to) : null;
         // If selection is all within one div, then default occurs; else return existing selection
         if ((fromDiv || toDiv) && !$anchor.sameParent($head)) {
             if (fromDiv != toDiv) {
