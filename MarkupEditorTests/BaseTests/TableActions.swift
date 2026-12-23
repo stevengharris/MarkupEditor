@@ -43,6 +43,17 @@ fileprivate class TableActionsSuite {
         { webview in webview.borderTable(.header) },
         { webview in webview.borderTable(.outer) },
         { webview in webview.borderTable(.none) },
+        { webview in webview.addCol(.before) },
+        { webview in webview.addCol(.after) },
+        { webview in webview.addHeader() },
+        { webview in webview.addCol(.before) },
+        { webview in webview.addCol(.after) },
+        { webview in webview.addHeader() },
+        { webview in webview.addCol(.before) },
+        { webview in webview.addCol(.after) },
+        { webview in webview.addHeader() },
+        { webview in webview.addRow(.before) },
+        { webview in webview.addRow(.after) },
     ]
 }
 fileprivate typealias Suite = TableActionsSuite
