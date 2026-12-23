@@ -1305,7 +1305,6 @@ class Mark {
         if (!type)
             throw new RangeError(`There is no mark type ${json.type} in this schema`);
         let mark = type.create(json.attrs);
-        type.checkAttrs(mark.attrs);
         return mark;
     }
     /**
@@ -2285,11 +2284,11 @@ let Node$1 = class Node {
     */
     check() {
         this.type.checkContent(this.content);
-        this.type.checkAttrs(this.attrs);
+        checkAttrs(this.type.attrs, this.attrs, "node", this.type.name);
         let copy = Mark.none;
         for (let i = 0; i < this.marks.length; i++) {
             let mark = this.marks[i];
-            mark.type.checkAttrs(mark.attrs);
+            checkAttrs(mark.type.attrs, mark.attrs, "mark", mark.type.name);
             copy = mark.addToSet(copy);
         }
         if (!Mark.sameSet(copy, this.marks))
@@ -2330,11 +2329,22 @@ let Node$1 = class Node {
         }
         let content = Fragment.fromJSON(schema, json.content);
         let node = schema.nodeType(json.type).create(json.attrs, content, marks);
-        node.type.checkAttrs(node.attrs);
         return node;
     }
 };
 Node$1.prototype.text = undefined;
+// V8 can leak big strings if you take a slice from them and hang on
+// to the slice (https://issues.chromium.org/issues/41480525). If it
+// looks like we're on V8 (by stack trace pattern), use such strings
+// as index to an object first to intern them to avoid leaking memory
+// in, for example, inverted steps stored in history. (#1609)
+const v8InternHack = (() => {
+    let { stack } = new Error("/");
+    if (!stack || !/\n\s*at\s/.test(stack))
+        return s => s;
+    let obj = Object.create(null);
+    return s => { obj[s]; return s; };
+})();
 class TextNode extends Node$1 {
     /**
     @internal
@@ -2351,7 +2361,7 @@ class TextNode extends Node$1 {
         return wrapMarks(this.marks, JSON.stringify(this.text));
     }
     get textContent() { return this.text; }
-    textBetween(from, to) { return this.text.slice(from, to); }
+    textBetween(from, to) { return v8InternHack(this.text.slice(from, to)); }
     get nodeSize() { return this.text.length; }
     mark(marks) {
         return marks == this.marks ? this : new TextNode(this.type, this.attrs, this.text, marks);
@@ -2364,7 +2374,7 @@ class TextNode extends Node$1 {
     cut(from = 0, to = this.text.length) {
         if (from == 0 && to == this.text.length)
             return this;
-        return this.withText(this.text.slice(from, to));
+        return this.withText(v8InternHack(this.text.slice(from, to)));
     }
     eq(other) {
         return this.sameMarkup(other) && this.text == other.text;
@@ -2379,6 +2389,15 @@ function wrapMarks(marks, str) {
     for (let i = marks.length - 1; i >= 0; i--)
         str = marks[i].type.name + "(" + str + ")";
     return str;
+}
+function checkAttrs(attrs, values, type, name) {
+    for (let attr in values)
+        if (!(attr in attrs))
+            throw new RangeError(`Unsupported attribute ${attr} for ${type} of type ${name}`);
+    for (let attr in attrs) {
+        if (attrs[attr].validate)
+            attrs[attr].validate(values[attr]);
+    }
 }
 
 /**
@@ -2834,26 +2853,20 @@ function defaultAttrs(attrs) {
 function computeAttrs(attrs, value) {
     let built = Object.create(null);
     for (let name in attrs) {
+        let attr = attrs[name];
         let given = value && value[name];
         if (given === undefined) {
-            let attr = attrs[name];
             if (attr.hasDefault)
                 given = attr.default;
             else
                 throw new RangeError("No value supplied for attribute " + name);
         }
+        else if (attr.validate) {
+            attr.validate(given);
+        }
         built[name] = given;
     }
     return built;
-}
-function checkAttrs(attrs, values, type, name) {
-    for (let attr in values)
-        if (!(attr in attrs))
-            throw new RangeError(`Unsupported attribute ${attr} for ${type} of type ${name}`);
-    for (let attr in attrs) {
-        if (attrs[attr].validate)
-            attrs[attr].validate(values[attr]);
-    }
 }
 function initAttrs(typeName, attrs) {
     let result = Object.create(null);
@@ -3026,11 +3039,9 @@ let NodeType$1 = class NodeType {
             throw new RangeError(`Invalid content for node ${this.name}: ${content.toString().slice(0, 50)}`);
     }
     /**
-    @internal
+    @internal no longer useful, but called by old prosemirror-view versions
     */
-    checkAttrs(attrs) {
-        checkAttrs(this.attrs, attrs, "node", this.name);
-    }
+    checkAttrs(attrs) { }
     /**
     Check whether the given mark type is allowed in this node.
     */
@@ -3087,15 +3098,43 @@ function validateType(typeName, attrName, type) {
     return (value) => {
         let name = value === null ? "null" : typeof value;
         if (types.indexOf(name) < 0)
-            throw new RangeError(`Expected value of type ${types} for attribute ${attrName} on type ${typeName}, got ${name}`);
+            throw new ValidationError(`Expected value of type ${types} for attribute ${attrName} on type ${typeName}, got ${name}`);
     };
+}
+/**
+The type of error that indicates a failed attribute
+[validation](https://prosemirror.net/docs/ref/#model.AttributeSpec.validate).
+*/
+class ValidationError extends Error {
+    /**
+    Create a validation error.
+    */
+    constructor(message, 
+    /**
+    If this error wraps an exception of another type, it is
+    available in this property.
+    */
+    cause) {
+        super(message);
+        this.cause = cause;
+    }
 }
 // Attribute descriptors
 class Attribute {
     constructor(typeName, attrName, options) {
         this.hasDefault = Object.prototype.hasOwnProperty.call(options, "default");
         this.default = options.default;
-        this.validate = typeof options.validate == "string" ? validateType(typeName, attrName, options.validate) : options.validate;
+        let { validate } = options;
+        this.validate = typeof validate == "string" ? validateType(typeName, attrName, validate) :
+            validate ? value => {
+                try {
+                    validate(value);
+                }
+                catch (e) {
+                    throw e instanceof ValidationError ? e : e instanceof Error
+                        ? new ValidationError(e.message, e) : new ValidationError(String(e));
+                }
+            } : undefined;
     }
     get isRequired() {
         return !this.hasDefault;
@@ -3175,12 +3214,6 @@ class MarkType {
         for (let i = 0; i < set.length; i++)
             if (set[i].type == this)
                 return set[i];
-    }
-    /**
-    @internal
-    */
-    checkAttrs(attrs) {
-        checkAttrs(this.attrs, attrs, "mark", this.name);
     }
     /**
     Queries whether a given mark type is
@@ -4373,9 +4406,12 @@ class StepMap {
                 if (simple)
                     return result;
                 let recover = pos == (assoc < 0 ? start : end) ? null : makeRecover(i / 3, pos - start);
-                let del = pos == start ? DEL_AFTER : pos == end ? DEL_BEFORE : DEL_ACROSS;
-                if (assoc < 0 ? pos != start : pos != end)
-                    del |= DEL_SIDE;
+                let del = 0;
+                if (oldSize) {
+                    del |= pos == start ? DEL_AFTER : pos == end ? DEL_BEFORE : DEL_ACROSS;
+                    if (assoc < 0 ? pos != start : pos != end)
+                        del |= DEL_SIDE;
+                }
                 return new MapResult(result, del, recover);
             }
             diff += newSize - oldSize;
@@ -4420,6 +4456,60 @@ class StepMap {
         return new StepMap(this.ranges, !this.inverted);
     }
     /**
+    Create a step map that contains both the replaced ranges in
+    `this` and those in `other`, which should start from the
+    document produced by `this`. Will merge overlapping ranges. Note
+    that composed ranges may not map positions precisely the same as
+    separate ranges. They are mostly useful to inspect the form of
+    the combined changes made by a group of steps.
+    */
+    compose(other) {
+        if (!this.ranges.length)
+            return other;
+        if (!other.ranges.length)
+            return this;
+        let cur0 = new RangeCursor(this), cur1 = new RangeCursor(other);
+        let result = [];
+        for (;;) {
+            if (cur0.fromA == 1e9 && cur1.fromA == 1e9)
+                return new StepMap(result);
+            let fromA, toMid, del, ins;
+            if (cur0.fromB < cur1.fromA) {
+                ({ fromA, del, ins } = cur0);
+                toMid = cur0.fromB + ins;
+                cur0.next();
+            }
+            else {
+                ({ del, ins } = cur1);
+                fromA = cur1.fromA - cur0.off;
+                toMid = cur1.fromA + del;
+                cur1.next();
+            }
+            for (;;) {
+                if (cur0.fromB < cur1.fromA && cur0.fromB < toMid) {
+                    // Overlap of cur0.fromB to min(cur0.fromB + ins, toMid)
+                    let overlap = Math.min(cur0.fromB + cur0.ins, toMid) - cur0.fromB;
+                    del += cur0.del - overlap;
+                    ins += cur0.ins - overlap;
+                    toMid = Math.max(toMid, cur0.fromB + cur0.ins);
+                    cur0.next();
+                }
+                else if (cur1.fromA < toMid) {
+                    // Overlap from cur1.fromA to min(cur1.fromA + del, toMid)
+                    let overlap = Math.min(cur1.fromA + cur1.del, toMid) - cur1.fromA;
+                    del += cur1.del - overlap;
+                    ins += cur1.ins - overlap;
+                    toMid = Math.max(toMid, cur1.fromA + cur1.del);
+                    cur1.next();
+                }
+                else {
+                    break;
+                }
+            }
+            result.push(fromA, del, ins);
+        }
+    }
+    /**
     @internal
     */
     toString() {
@@ -4438,6 +4528,39 @@ class StepMap {
 A StepMap that contains no changed ranges.
 */
 StepMap.empty = new StepMap([]);
+class RangeCursor {
+    constructor(map) {
+        this.fromA = -1;
+        this.fromB = -1;
+        this.del = 0;
+        this.ins = 0;
+        this.off = 0;
+        this.i = 0;
+        this.ranges = map.ranges;
+        this.inverted = map.inverted;
+        this.next();
+    }
+    next() {
+        this.off += this.ins - this.del;
+        if (this.i == this.ranges.length) {
+            this.fromA = this.fromB = 1e9;
+            this.ins = this.del = 0;
+        }
+        else if (this.inverted) {
+            this.fromB = this.ranges[this.i++];
+            this.ins = this.ranges[this.i++];
+            this.del = this.ranges[this.i++];
+            this.fromA = this.fromB - this.off;
+        }
+        else {
+            this.fromA = this.ranges[this.i++];
+            this.del = this.ranges[this.i++];
+            this.ins = this.ranges[this.i++];
+            this.fromB = this.fromA + this.off;
+        }
+        return this;
+    }
+}
 /**
 A mapping represents a pipeline of zero or more [step
 maps](https://prosemirror.net/docs/ref/#transform.StepMap). It has special provisions for losslessly
@@ -4500,9 +4623,11 @@ class Mapping {
     mirroring information).
     */
     appendMapping(mapping) {
-        for (let i = 0, startSize = this._maps.length; i < mapping._maps.length; i++) {
+        for (let i = mapping.from, startSize = this._maps.length; i < mapping.to; i++) {
             let mirr = mapping.getMirror(i);
-            this.appendMap(mapping._maps[i], mirr != null && mirr < i ? startSize + mirr : undefined);
+            if (mirr != null)
+                mirr = mirr < i && mirr >= mapping.from ? startSize + (mirr - mapping.from) : undefined;
+            this.appendMap(mapping._maps[i], mirr);
         }
     }
     /**
@@ -4528,9 +4653,11 @@ class Mapping {
     Append the inverse of the given mapping to this one.
     */
     appendMappingInverted(mapping) {
-        for (let i = mapping.maps.length - 1, totalSize = this._maps.length + mapping._maps.length; i >= 0; i--) {
+        for (let i = mapping.to - 1, totalSize = this._maps.length + (mapping.to - mapping.from); i >= mapping.from; i--) {
             let mirr = mapping.getMirror(i);
-            this.appendMap(mapping._maps[i].invert(), mirr != null && mirr > i ? totalSize - mirr - 1 : undefined);
+            if (mirr != null)
+                mirr = mirr > i && mirr < mapping.to ? totalSize - (mirr - mapping.from) - 1 : undefined;
+            this.appendMap(mapping._maps[i].invert(), mirr);
         }
     }
     /**
@@ -4721,14 +4848,27 @@ class AddMarkStep extends Step {
         }, parent), oldSlice.openStart, oldSlice.openEnd);
         return StepResult.fromReplace(doc, this.from, this.to, slice);
     }
-    invert() {
-        return new RemoveMarkStep(this.from, this.to, this.mark);
+    invert(doc) {
+        let steps = [];
+        doc.nodesBetween(this.from, this.to, (node, pos) => {
+            if (node.isInline && node.isAtom) {
+                let added = this.mark.addToSet(node.marks);
+                if (!Mark.sameSet(added, node.marks)) {
+                    let from = Math.max(this.from, pos), to = Math.min(this.to, pos + node.nodeSize);
+                    pushMarkStep(RemoveMarkStep, from, to, this.mark, steps);
+                    for (let mark of node.marks)
+                        if (!mark.isInSet(added))
+                            pushMarkStep(AddMarkStep, from, to, mark, steps);
+                }
+            }
+        });
+        return steps.length == 1 ? steps[0] : new MarkSetStep(steps);
     }
     map(mapping) {
-        let from = mapping.mapResult(this.from, 1), to = mapping.mapResult(this.to, -1);
-        if (from.deleted && to.deleted || from.pos >= to.pos)
+        let from = mapping.map(this.from, 1), to = mapping.map(this.to, -1);
+        if (from >= to)
             return null;
-        return new AddMarkStep(from.pos, to.pos, this.mark);
+        return new AddMarkStep(from, to, this.mark);
     }
     merge(other) {
         if (other instanceof AddMarkStep &&
@@ -4783,14 +4923,19 @@ class RemoveMarkStep extends Step {
         }, doc), oldSlice.openStart, oldSlice.openEnd);
         return StepResult.fromReplace(doc, this.from, this.to, slice);
     }
-    invert() {
-        return new AddMarkStep(this.from, this.to, this.mark);
+    invert(doc) {
+        let steps = [];
+        doc.nodesBetween(this.from, this.to, (node, pos) => {
+            if (node.isInline && node.isAtom && this.mark.isInSet(node.marks))
+                pushMarkStep(AddMarkStep, Math.max(this.from, pos), Math.min(this.to, pos + node.nodeSize), this.mark, steps);
+        });
+        return steps.length == 1 ? steps[0] : new MarkSetStep(steps);
     }
     map(mapping) {
-        let from = mapping.mapResult(this.from, 1), to = mapping.mapResult(this.to, -1);
-        if (from.deleted && to.deleted || from.pos >= to.pos)
+        let from = mapping.map(this.from, 1), to = mapping.map(this.to, -1);
+        if (from >= to)
             return null;
-        return new RemoveMarkStep(from.pos, to.pos, this.mark);
+        return new RemoveMarkStep(from, to, this.mark);
     }
     merge(other) {
         if (other instanceof RemoveMarkStep &&
@@ -4813,6 +4958,59 @@ class RemoveMarkStep extends Step {
     }
 }
 Step.jsonID("removeMark", RemoveMarkStep);
+function pushMarkStep(cls, from, to, mark, target) {
+    let last = target.length ? target[target.length - 1] : null;
+    if (last && last instanceof cls && last.to == from && last.mark.eq(mark)) {
+        target[target.length - 1] = new cls(last.from, to, mark);
+    }
+    else {
+        target.push(new cls(from, to, mark));
+    }
+}
+class MarkSetStep extends Step {
+    constructor(steps) {
+        super();
+        this.steps = steps;
+    }
+    apply(doc) {
+        for (let step of this.steps) {
+            let result = step.apply(doc);
+            if (!result.doc)
+                return result;
+            doc = result.doc;
+        }
+        return new StepResult(doc, null);
+    }
+    invert(doc) {
+        let steps = [];
+        for (let step of this.steps) {
+            let inv = step.invert(doc);
+            if (inv instanceof MarkSetStep)
+                inv.steps.forEach(s => steps.push(s));
+            else
+                steps.push(inv);
+        }
+        return new MarkSetStep(steps);
+    }
+    map(mapping) {
+        let result = [];
+        for (let step of this.steps) {
+            let mapped = step.map(mapping);
+            if (mapped)
+                result.push(mapped);
+        }
+        return result.length ? new MarkSetStep(result) : null;
+    }
+    toJSON() {
+        return { stepType: "markSet", steps: this.steps.map(s => s.toJSON()) };
+    }
+    static fromJSON(schema, json) {
+        if (!Array.isArray(json.steps) || !json.steps.every((s) => s.stepType == "addMark" || s.stepType == "removeMark"))
+            throw new RangeError("Invalid JSON for MarkSetStep");
+        return new MarkSetStep(json.steps.map((s) => Step.fromJSON(schema, s)));
+    }
+}
+Step.jsonID("markSet", MarkSetStep);
 /**
 Add a mark to a specific node.
 */
@@ -4838,7 +5036,7 @@ class AddNodeMarkStep extends Step {
         if (!node)
             return StepResult.fail("No node at mark step's position");
         let updated = node.type.create(node.attrs, null, this.mark.addToSet(node.marks));
-        return StepResult.fromReplace(doc, this.pos, this.pos + 1, new Slice(Fragment.from(updated), 0, node.isLeaf ? 0 : 1));
+        return StepResult.fromReplace(doc, this.pos, this.pos + 1, new Slice(Fragment.from(updated), 0, updated.isLeaf ? 0 : 1));
     }
     invert(doc) {
         let node = doc.nodeAt(this.pos);
@@ -4895,7 +5093,7 @@ class RemoveNodeMarkStep extends Step {
         if (!node)
             return StepResult.fail("No node at mark step's position");
         let updated = node.type.create(node.attrs, null, this.mark.removeFromSet(node.marks));
-        return StepResult.fromReplace(doc, this.pos, this.pos + 1, new Slice(Fragment.from(updated), 0, node.isLeaf ? 0 : 1));
+        return StepResult.fromReplace(doc, this.pos, this.pos + 1, new Slice(Fragment.from(updated), 0, updated.isLeaf ? 0 : 1));
     }
     invert(doc) {
         let node = doc.nodeAt(this.pos);
@@ -5094,7 +5292,7 @@ class ReplaceAroundStep extends Step {
         let from = mapping.mapResult(this.from, 1), to = mapping.mapResult(this.to, -1);
         let gapFrom = this.from == this.gapFrom ? from.pos : mapping.map(this.gapFrom, -1);
         let gapTo = this.to == this.gapTo ? to.pos : mapping.map(this.gapTo, 1);
-        if ((from.deletedAcross && to.deletedAcross) || gapFrom < from.pos || gapTo > to.pos)
+        if ((from.deletedAcross && to.deletedAcross) || gapFrom < from.pos || gapTo > to.pos || gapFrom > gapTo)
             return null;
         return new ReplaceAroundStep(from.pos, to.pos, gapFrom, gapTo, this.slice, this.insert, this.structure);
     }
@@ -5137,36 +5335,22 @@ function contentBetween(doc, from, to) {
 }
 
 function addMark(tr, from, to, mark) {
-    let removed = [], added = [];
-    let removing, adding;
+    let added = [];
     tr.doc.nodesBetween(from, to, (node, pos, parent) => {
         if (!node.isInline)
             return;
         let marks = node.marks;
         if (!mark.isInSet(marks) && parent.type.allowsMarkType(mark.type)) {
             let start = Math.max(pos, from), end = Math.min(pos + node.nodeSize, to);
-            let newSet = mark.addToSet(marks);
-            for (let i = 0; i < marks.length; i++) {
-                if (!marks[i].isInSet(newSet)) {
-                    if (removing && removing.to == start && removing.mark.eq(marks[i]))
-                        removing.to = end;
-                    else
-                        removed.push(removing = new RemoveMarkStep(start, end, marks[i]));
-                }
-            }
-            if (adding && adding.to == start)
-                adding.to = end;
-            else
-                added.push(adding = new AddMarkStep(start, end, mark));
+            pushMarkStep(AddMarkStep, start, end, mark, added);
         }
     });
-    removed.forEach(s => tr.step(s));
     added.forEach(s => tr.step(s));
 }
 function removeMark(tr, from, to, mark) {
     let matched = [], step = 0;
     tr.doc.nodesBetween(from, to, (node, pos) => {
-        if (!node.isInline)
+        if (!node.isInline || !node.isAtom)
             return;
         step++;
         let toRemove = null;
@@ -5374,7 +5558,7 @@ function setBlockType(tr, from, to, type, attrs) {
 function replaceNewlines(tr, node, pos, mapFrom) {
     node.forEach((child, offset) => {
         if (child.isText) {
-            let m, newline = /\r?\n|\r/g;
+            let m, newline = /[\r\n]/g;
             while (m = newline.exec(child.text)) {
                 let start = tr.mapping.slice(mapFrom).map(pos + 1 + offset + m.index);
                 tr.replaceWith(start, start + 1, node.type.schema.linebreakReplacement.create());
@@ -5545,17 +5729,24 @@ function dropPoint(doc, pos, slice) {
     for (let pass = 1; pass <= (slice.openStart == 0 && slice.size ? 2 : 1); pass++) {
         for (let d = $pos.depth; d >= 0; d--) {
             let bias = d == $pos.depth ? 0 : $pos.pos <= ($pos.start(d + 1) + $pos.end(d + 1)) / 2 ? -1 : 1;
-            let insertPos = $pos.index(d) + (bias > 0 ? 1 : 0);
-            let parent = $pos.node(d), fits = false;
-            if (pass == 1) {
-                fits = parent.canReplace(insertPos, insertPos, content);
+            for (let attempt = 0; attempt < 2; attempt++) {
+                if (attempt) {
+                    if (!bias)
+                        break;
+                    bias = -bias;
+                }
+                let insertPos = $pos.index(d) + (bias > 0 ? 1 : 0);
+                let parent = $pos.node(d), fits = false;
+                if (pass == 1) {
+                    fits = parent.canReplace(insertPos, insertPos, content);
+                }
+                else {
+                    let wrapping = parent.contentMatchAt(insertPos).findWrapping(content.firstChild.type);
+                    fits = wrapping && parent.canReplaceWith(insertPos, insertPos, wrapping[0]);
+                }
+                if (fits)
+                    return bias == 0 ? $pos.pos : bias < 0 ? $pos.before(d + 1) : $pos.after(d + 1);
             }
-            else {
-                let wrapping = parent.contentMatchAt(insertPos).findWrapping(content.firstChild.type);
-                fits = wrapping && parent.canReplaceWith(insertPos, insertPos, wrapping[0]);
-            }
-            if (fits)
-                return bias == 0 ? $pos.pos : bias < 0 ? $pos.before(d + 1) : $pos.after(d + 1);
         }
     }
     return null;
@@ -5702,10 +5893,11 @@ class Fitter {
     }
     openMore() {
         let { content, openStart, openEnd } = this.unplaced;
-        let inner = contentAt(content, openStart);
-        if (!inner.childCount || inner.firstChild.isLeaf)
+        if (maxOpen(content, -1) <= openStart)
             return false;
-        this.unplaced = new Slice(content, openStart + 1, Math.max(openEnd, inner.size + openStart >= content.size - openEnd ? openStart + 1 : 0));
+        if (this.unplaced.size > 1 && maxOpen(content, 1) > openEnd)
+            openEnd++;
+        this.unplaced = new Slice(content, openStart + 1, openEnd);
         return true;
     }
     dropNode() {
@@ -5763,15 +5955,14 @@ class Fitter {
         if (toEnd && openEndCount < 0 && parent && parent.type == this.frontier[this.depth].type && this.frontier.length > 1)
             this.closeFrontierNode();
         // Add new frontier nodes for any open nodes at the end.
-        for (let i = 0, cur = fragment; i < openEndCount; i++) {
-            let node = cur.lastChild;
-            this.frontier.push({ type: node.type, match: node.contentMatchAt(node.childCount) });
-            cur = node.content;
+        for (let i = 0, cur = add[add.length - 1]; cur && i < openEndCount; i++) {
+            this.frontier.push({ type: cur.type, match: cur.contentMatchAt(cur.childCount) });
+            cur = cur.lastChild;
         }
         // Update `this.unplaced`. Drop the entire node from which we
         // placed it we got to its end, otherwise just drop the placed
         // nodes.
-        this.unplaced = !toEnd ? new Slice(dropFromFragment(slice.content, sliceDepth, taken), slice.openStart, slice.openEnd)
+        this.unplaced = !toEnd ? new Slice(dropFromFragment(slice.content, sliceDepth, taken), sliceDepth, slice.openEnd)
             : sliceDepth == 0 ? Slice.empty
                 : new Slice(dropFromFragment(slice.content, sliceDepth - 1, 1), sliceDepth - 1, openEndCount < 0 ? slice.openEnd : sliceDepth - 1);
     }
@@ -5874,6 +6065,14 @@ function invalidMarks(type, fragment, start) {
 }
 function definesContent(type) {
     return type.spec.defining || type.spec.definingForContent;
+}
+function maxOpen(frag, side) {
+    for (let count = 0;; count++) {
+        let ch = side < 0 ? frag.firstChild : frag.lastChild;
+        if (!ch || ch.isAtom)
+            return count;
+        frag = ch.content;
+    }
 }
 function replaceRange(tr, from, to, slice) {
     if (!slice.size)
@@ -6059,8 +6258,15 @@ class AttrStep extends Step {
         for (let name in node.attrs)
             attrs[name] = node.attrs[name];
         attrs[this.attr] = this.value;
-        let updated = node.type.create(attrs, null, node.marks);
-        return StepResult.fromReplace(doc, this.pos, this.pos + 1, new Slice(Fragment.from(updated), 0, node.isLeaf ? 0 : 1));
+        try {
+            node = node.type.create(attrs, null, node.marks);
+        }
+        catch (e) {
+            if (!(e instanceof ValidationError))
+                throw e;
+            return StepResult.fail(e.message);
+        }
+        return StepResult.fromReplace(doc, this.pos, this.pos + 1, new Slice(Fragment.from(node), 0, node.isLeaf ? 0 : 1));
     }
     getMap() {
         return StepMap.empty;
@@ -6105,8 +6311,15 @@ class DocAttrStep extends Step {
         for (let name in doc.attrs)
             attrs[name] = doc.attrs[name];
         attrs[this.attr] = this.value;
-        let updated = doc.type.create(attrs, doc.content, doc.marks);
-        return StepResult.ok(updated);
+        try {
+            doc = doc.type.create(attrs, doc.content, doc.marks);
+        }
+        catch (e) {
+            if (!(e instanceof ValidationError))
+                throw e;
+            return StepResult.fail(e.message);
+        }
+        return StepResult.ok(doc);
     }
     getMap() {
         return StepMap.empty;
@@ -7441,30 +7654,30 @@ const domIndex = function (node) {
             return index;
     }
 };
-const parentNode = function (node) {
+function parentNode(node) {
     let parent = node.assignedSlot || node.parentNode;
     return parent && parent.nodeType == 11 ? parent.host : parent;
-};
+}
 let reusedRange = null;
 // Note that this will always return the same range, because DOM range
 // objects are every expensive, and keep slowing down subsequent DOM
 // updates, for some reason.
-const textRange = function (node, from, to) {
+function textRange(node, from, to) {
     let range = reusedRange || (reusedRange = document.createRange());
     range.setEnd(node, to == null ? node.nodeValue.length : to);
     range.setStart(node, from || 0);
     return range;
-};
-const clearReusedRange = function () {
+}
+function clearReusedRange() {
     reusedRange = null;
-};
+}
 // Scans forward and backward through DOM positions equivalent to the
 // given one to see if the two are in the same place (i.e. after a
 // text node vs at the end of that text node)
-const isEquivalentPosition = function (node, off, targetNode, targetOff) {
+function isEquivalentPosition(node, off, targetNode, targetOff) {
     return targetNode && (scanFor(node, off, targetNode, targetOff, -1) ||
         scanFor(node, off, targetNode, targetOff, 1));
-};
+}
 const atomElements = /^(img|br|input|textarea|hr)$/i;
 function scanFor(node, off, targetNode, targetOff, dir) {
     var _a;
@@ -7473,19 +7686,22 @@ function scanFor(node, off, targetNode, targetOff, dir) {
             return true;
         if (off == (dir < 0 ? 0 : nodeSize(node))) {
             let parent = node.parentNode;
-            if (!parent || parent.nodeType != 1 || hasBlockDesc(node) || atomElements.test(node.nodeName) ||
+            if (!parent || !isElt(parent) || isElt(node) && hasNodeDesc(node) || atomElements.test(node.nodeName) ||
                 node.contentEditable == "false")
                 return false;
             off = domIndex(node) + (dir < 0 ? 0 : 1);
             node = parent;
         }
-        else if (node.nodeType == 1) {
+        else if (isElt(node)) {
             let child = node.childNodes[off + (dir < 0 ? -1 : 0)];
-            if (child.nodeType == 1 && child.contentEditable == "false") {
+            if (isElt(child) && child.contentEditable == "false") {
                 if ((_a = child.pmViewDesc) === null || _a === void 0 ? void 0 : _a.ignoreForSelection)
                     off += dir;
                 else
                     return false;
+            }
+            else if (isElt(child) && hasNodeDesc(child) || atomElements.test(child.nodeName)) {
+                return false;
             }
             else {
                 node = child;
@@ -7500,17 +7716,22 @@ function scanFor(node, off, targetNode, targetOff, dir) {
 function nodeSize(node) {
     return node.nodeType == 3 ? node.nodeValue.length : node.childNodes.length;
 }
-function textNodeBefore$1(node, offset) {
+function isElt(node) { return node.nodeType == 1; }
+function isText(node) { return node.nodeType == 3; }
+function contains(parent, child) {
+    return child ? parent.contains(isElt(child) ? child : child.parentNode) : false;
+}
+function textNodeBefore(node, offset) {
     for (;;) {
-        if (node.nodeType == 3 && offset)
+        if (isText(node) && offset)
             return node;
-        if (node.nodeType == 1 && offset > 0) {
+        if (isElt(node) && offset > 0) {
             if (node.contentEditable == "false")
                 return null;
             node = node.childNodes[offset - 1];
             offset = nodeSize(node);
         }
-        else if (node.parentNode && !hasBlockDesc(node)) {
+        else if (node.parentNode && !hasNodeDesc(node, true)) {
             offset = domIndex(node);
             node = node.parentNode;
         }
@@ -7519,17 +7740,17 @@ function textNodeBefore$1(node, offset) {
         }
     }
 }
-function textNodeAfter$1(node, offset) {
+function textNodeAfter(node, offset) {
     for (;;) {
-        if (node.nodeType == 3 && offset < node.nodeValue.length)
+        if (isText(node) && offset < node.nodeValue.length)
             return node;
-        if (node.nodeType == 1 && offset < node.childNodes.length) {
+        if (isElt(node) && offset < node.childNodes.length) {
             if (node.contentEditable == "false")
                 return null;
             node = node.childNodes[offset];
             offset = 0;
         }
-        else if (node.parentNode && !hasBlockDesc(node)) {
+        else if (node.parentNode && !hasNodeDesc(node, true)) {
             offset = domIndex(node) + 1;
             node = node.parentNode;
         }
@@ -7547,21 +7768,27 @@ function isOnEdge(node, offset, parent) {
         if (!node)
             return false;
         atStart = atStart && index == 0;
-        atEnd = atEnd && index == nodeSize(node);
+        atEnd = atEnd && index == nodeSize(node) - 1;
     }
+    return false;
 }
-function hasBlockDesc(dom) {
+function hasNodeDesc(dom, isBlock = false) {
     let desc;
     for (let cur = dom; cur; cur = cur.parentNode)
         if (desc = cur.pmViewDesc)
             break;
-    return desc && desc.node && desc.node.isBlock && (desc.dom == dom || desc.contentDOM == dom);
+    return desc && desc.node && (!isBlock || desc.node.isBlock) && (desc.dom == dom || desc.contentDOM == dom);
 }
 // Work around Chrome issue https://bugs.chromium.org/p/chromium/issues/detail?id=447523
 // (isCollapsed inappropriately returns true in shadow dom)
-const selectionCollapsed = function (domSel) {
+function selectionCollapsed(domSel) {
     return domSel.focusNode && isEquivalentPosition(domSel.focusNode, domSel.focusOffset, domSel.anchorNode, domSel.anchorOffset);
-};
+}
+function writeSelection(sel, range) {
+    sel.collapse(range.anchorNode, range.anchorOffset);
+    if (range.focusNode != range.anchorNode || range.focusOffset != range.anchorOffset)
+        sel.extend(range.focusNode, range.focusOffset);
+}
 function keyEvent(keyCode, key) {
     let event = document.createEvent("Event");
     event.initEvent("keydown", true, true);
@@ -7597,24 +7824,20 @@ function caretFromPoint(doc, x, y) {
 const nav = typeof navigator != "undefined" ? navigator : null;
 const doc = typeof document != "undefined" ? document : null;
 const agent = (nav && nav.userAgent) || "";
-const ie_edge = /Edge\/(\d+)/.exec(agent);
-const ie_upto10 = /MSIE \d/.exec(agent);
-const ie_11up = /Trident\/(?:[7-9]|\d{2,})\..*rv:(\d+)/.exec(agent);
-const ie$1 = !!(ie_upto10 || ie_11up || ie_edge);
-const ie_version = ie_upto10 ? document.documentMode : ie_11up ? +ie_11up[1] : ie_edge ? +ie_edge[1] : 0;
-const gecko = !ie$1 && /gecko\/(\d+)/i.test(agent);
+const gecko = /gecko\/(\d+)/i.test(agent) && !/edge?\//i.test(agent);
 gecko && +(/Firefox\/(\d+)/.exec(agent) || [0, 0])[1];
-const _chrome = !ie$1 && /Chrome\/(\d+)/.exec(agent);
+const _chrome = /Chrome\/(\d+)/.exec(agent);
 const chrome = !!_chrome;
 const chrome_version = _chrome ? +_chrome[1] : 0;
-const safari = !ie$1 && !!nav && /Apple Computer/.test(nav.vendor);
+const safari = !!nav && /Apple Computer/.test(nav.vendor);
+const safari_version = safari ? Number((/ Version\/(\d+(\.\d+)?)/.exec(agent) || [0, 0])[1]) : 0;
 // Is true for both iOS and iPadOS for convenience
 const ios = safari && (/Mobile\/\w+/.test(agent) || !!nav && nav.maxTouchPoints > 2);
 const mac$3 = ios || (nav ? /Mac/.test(nav.platform) : false);
 const windows$1 = nav ? /Win/.test(nav.platform) : false;
 const android = /Android \d/.test(agent);
 const webkit = !!doc && "webkitFontSmoothing" in doc.documentElement.style;
-const webkit_version = webkit ? +(/\bAppleWebKit\/(\d+)/.exec(navigator.userAgent) || [0, 0])[1] : 0;
+const webkit_version = webkit ? +(/\bAppleWebKit\/(\d+)/.exec(agent) || [0, 0])[1] : 0;
 
 function windowRect(doc) {
     let vp = doc.defaultView && doc.defaultView.visualViewport;
@@ -7638,6 +7861,30 @@ function clientRect(node) {
     return { left: rect.left, right: rect.left + node.clientWidth * scaleX,
         top: rect.top, bottom: rect.top + node.clientHeight * scaleY };
 }
+function rectNextTo(node, offset, dir) {
+    for (;;) {
+        if (dir < 0 ? offset : offset < nodeSize(node)) {
+            if (isText(node))
+                return singleRect(textRange(node, offset + (dir < 0 ? -1 : 0), offset + (dir > 0 ? 1 : 0)), -dir);
+            let next = node.childNodes[dir < 0 ? offset - 1 : offset];
+            if (isText(next)) {
+                node = next;
+                offset = dir < 0 ? next.nodeValue.length : 0;
+            }
+            else if (isElt(next))
+                return singleRect(next, -dir);
+            else
+                return null;
+        }
+        else if (hasNodeDesc(node, true) || !node.parentNode) {
+            return null;
+        }
+        else {
+            offset = domIndex(node) + (dir < 0 ? 0 : 1);
+            node = node.parentNode;
+        }
+    }
+}
 function scrollRectIntoView(view, rect, startDOM) {
     // Skip empty rects with all sides at 0, for example, when the element has no CSS box (display: none)
     if (!nonZero(rect) && rect.left == 0)
@@ -7647,13 +7894,12 @@ function scrollRectIntoView(view, rect, startDOM) {
     for (let parent = startDOM || view.dom;;) {
         if (!parent)
             break;
-        if (parent.nodeType != 1) {
+        if (!isElt(parent)) {
             parent = parentNode(parent);
             continue;
         }
-        let elt = parent;
-        let atTop = elt == doc.body;
-        let bounding = atTop ? windowRect(doc) : clientRect(elt);
+        let atTop = parent == doc.body;
+        let bounding = atTop ? windowRect(doc) : clientRect(parent);
         let moveX = 0, moveY = 0;
         if (rect.top < bounding.top + getSide(scrollThreshold, "top"))
             moveY = -(bounding.top - rect.top + getSide(scrollMargin, "top"));
@@ -7670,12 +7916,12 @@ function scrollRectIntoView(view, rect, startDOM) {
                 doc.defaultView.scrollBy(moveX, moveY);
             }
             else {
-                let startX = elt.scrollLeft, startY = elt.scrollTop;
+                let startX = parent.scrollLeft, startY = parent.scrollTop;
                 if (moveY)
-                    elt.scrollTop += moveY;
+                    parent.scrollTop += moveY;
                 if (moveX)
-                    elt.scrollLeft += moveX;
-                let dX = elt.scrollLeft - startX, dY = elt.scrollTop - startY;
+                    parent.scrollLeft += moveX;
+                let dX = parent.scrollLeft - startX, dY = parent.scrollTop - startY;
                 rect = { left: rect.left - dX, top: rect.top - dY, right: rect.right - dX, bottom: rect.bottom - dY };
             }
         }
@@ -7750,14 +7996,15 @@ function focusPreventScroll(dom) {
     }
 }
 function findOffsetInNode(node, coords) {
-    let closest, dxClosest = 2e8, coordsClosest, offset = 0;
+    let closest;
+    let dxClosest = 2e8, coordsClosest, offset = 0;
     let rowBot = coords.top, rowTop = coords.top;
-    let firstBelow, coordsBelow;
+    let firstBelow;
     for (let child = node.firstChild, childIndex = 0; child; child = child.nextSibling, childIndex++) {
         let rects;
-        if (child.nodeType == 1)
+        if (isElt(child) && child.contentEditable !== "false")
             rects = child.getClientRects();
-        else if (child.nodeType == 3)
+        else if (isText(child))
             rects = textRange(child).getClientRects();
         else
             continue;
@@ -7771,18 +8018,19 @@ function findOffsetInNode(node, coords) {
                 if (dx < dxClosest) {
                     closest = child;
                     dxClosest = dx;
-                    coordsClosest = dx && closest.nodeType == 3 ? {
+                    coordsClosest = dx && isText(closest) ? {
                         left: rect.right < coords.left ? rect.right : rect.left,
                         top: coords.top
                     } : coords;
-                    if (child.nodeType == 1 && dx)
+                    if (isElt(child) && dx)
                         offset = childIndex + (coords.left >= (rect.left + rect.right) / 2 ? 1 : 0);
                     continue;
                 }
             }
-            else if (rect.top > coords.top && !firstBelow && rect.left <= coords.left && rect.right >= coords.left) {
-                firstBelow = child;
-                coordsBelow = { left: Math.max(rect.left, Math.min(rect.right, coords.left)), top: rect.top };
+            else if (rect.top > coords.top && (!firstBelow || firstBelow.rect.top < rect.top - 20)) {
+                let dx = horizDist(coords.left, rect);
+                if (!firstBelow || (!dx == !firstBelow.dx ? firstBelow.rect.top > rect.top : !dx))
+                    firstBelow = { node: child, rect, dx, index: childIndex };
             }
             if (!closest && (coords.left >= rect.right && coords.top >= rect.top ||
                 coords.left >= rect.left && coords.top >= rect.bottom))
@@ -7790,13 +8038,15 @@ function findOffsetInNode(node, coords) {
         }
     }
     if (!closest && firstBelow) {
-        closest = firstBelow;
-        coordsClosest = coordsBelow;
-        dxClosest = 0;
+        closest = firstBelow.node;
+        coordsClosest = { left: Math.max(firstBelow.rect.left, Math.min(firstBelow.rect.right, coords.left)),
+            top: firstBelow.rect.top };
+        offset = firstBelow.index;
+        dxClosest = firstBelow.dx;
     }
-    if (closest && closest.nodeType == 3)
+    if (closest && isText(closest))
         return findOffsetInText(closest, coordsClosest);
-    if (!closest || (dxClosest && closest.nodeType == 1))
+    if (!closest || dxClosest)
         return { node, offset };
     return findOffsetInNode(closest, coordsClosest);
 }
@@ -7828,55 +8078,72 @@ function targetKludge(dom, coords) {
     return dom;
 }
 function posFromElement(view, elt, coords) {
-    let { node, offset } = findOffsetInNode(elt, coords), bias = -1;
-    if (node.nodeType == 1 && !node.firstChild) {
+    let desc = view.docView.nearestDesc(elt, true);
+    let { node, offset } = findOffsetInNode(desc ? desc.dom : view.dom, coords), bias = -1;
+    if (isElt(node) && !node.firstChild) {
         let rect = node.getBoundingClientRect();
         bias = rect.left != rect.right && coords.left > (rect.left + rect.right) / 2 ? 1 : -1;
     }
-    return view.docView.posFromDOM(node, offset, bias);
+    return { pos: view.docView.posFromDOM(node, offset, bias), affinity: affinityFromCoords(node, offset, coords) };
+}
+function horizDist(x, rect) {
+    return x < rect.left ? rect.left - x : x > rect.right ? x - rect.right : 0;
+}
+function affinityFromCoords(node, offset, coords) {
+    let before = rectNextTo(node, offset, -1), after = rectNextTo(node, offset, 1);
+    if (!before)
+        return 1;
+    if (!after)
+        return -1;
+    if (before.bottom <= after.top) // Different lines
+        return coords.top > (before.bottom + after.top) / 2 ? 1 : -1;
+    // Same line
+    return horizDist(coords.left, before) < horizDist(coords.left, after) ? -1 : 1;
 }
 function posFromCaret(view, node, offset, coords) {
     // Browser (in caretPosition/RangeFromPoint) will agressively
     // normalize towards nearby inline nodes. Since we are interested in
     // positions between block nodes too, we first walk up the hierarchy
-    // of nodes to see if there are block nodes that the coordinates
-    // fall outside of. If so, we take the position before/after that
-    // block. If not, we call `posFromDOM` on the raw node/offset.
-    let outsideBlock = -1;
-    for (let cur = node, sawBlock = false;;) {
-        if (cur == view.dom)
-            break;
+    // of nodes to see if there are parent block nodes that the
+    // coordinates fall vertically outside of.
+    let outsideBlock = -1, outsideAffinity = 0;
+    for (let cur = node; cur != view.dom;) {
         let desc = view.docView.nearestDesc(cur, true), rect;
         if (!desc)
             return null;
-        if (desc.dom.nodeType == 1 && (desc.node.isBlock && desc.parent || !desc.contentDOM) &&
-            // Ignore elements with zero-size bounding rectangles
-            ((rect = desc.dom.getBoundingClientRect()).width || rect.height)) {
-            if (desc.node.isBlock && desc.parent && !/^T(R|BODY|HEAD|FOOT)$/.test(desc.dom.nodeName)) {
-                // Only apply the horizontal test to the innermost block. Vertical for any parent.
-                if (!sawBlock && rect.left > coords.left || rect.top > coords.top)
-                    outsideBlock = desc.posBefore;
-                else if (!sawBlock && rect.right < coords.left || rect.bottom < coords.top)
-                    outsideBlock = desc.posAfter;
-                sawBlock = true;
-            }
-            if (!desc.contentDOM && outsideBlock < 0 && !desc.node.isText) {
+        // Ignore elements with zero-size bounding rectangles
+        if (isElt(desc.dom) && ((rect = desc.dom.getBoundingClientRect()).width || rect.height)) {
+            if (!desc.contentDOM && !desc.node.isText &&
+                coords.left >= rect.left && coords.left <= rect.right &&
+                coords.top >= rect.top && coords.top <= rect.bottom) {
                 // If we are inside a leaf, return the side of the leaf closer to the coords
                 let before = desc.node.isBlock ? coords.top < (rect.top + rect.bottom) / 2
                     : coords.left < (rect.left + rect.right) / 2;
-                return before ? desc.posBefore : desc.posAfter;
+                return { pos: before ? desc.posBefore : desc.posAfter, affinity: before ? 1 : -1 };
+            }
+            if (desc.node.isBlock) {
+                if (desc.parent && (coords.top < rect.top || coords.top > rect.bottom)) {
+                    if (!/^T(R|BODY|HEAD|FOOT)$/.test(desc.dom.nodeName))
+                        [outsideBlock, outsideAffinity] = coords.top < rect.top ? [desc.posBefore, 1] : [desc.posAfter, -1];
+                }
+                else {
+                    break;
+                }
             }
         }
         cur = desc.dom.parentNode;
     }
-    return outsideBlock > -1 ? outsideBlock : view.docView.posFromDOM(node, offset, -1);
+    if (outsideBlock > -1)
+        return { pos: outsideBlock, affinity: outsideAffinity };
+    return { pos: view.docView.posFromDOM(node, offset, -1),
+        affinity: affinityFromCoords(node, offset, coords) };
 }
 function elementFromPoint(element, coords, box) {
     let len = element.childNodes.length;
     if (len && box.top < box.bottom) {
         for (let startI = Math.max(0, Math.min(len - 1, Math.floor(len * (coords.top - box.top) / (box.bottom - box.top)) - 2)), i = startI;;) {
             let child = element.childNodes[i];
-            if (child.nodeType == 1) {
+            if (isElt(child)) {
                 let rects = child.getClientRects();
                 for (let j = 0; j < rects.length; j++) {
                     let rect = rects[j];
@@ -7898,8 +8165,8 @@ function posAtCoords(view, coords) {
         ({ node, offset } = caret);
     let elt = (view.root.elementFromPoint ? view.root : doc)
         .elementFromPoint(coords.left, coords.top);
-    let pos;
-    if (!elt || !view.dom.contains(elt.nodeType != 1 ? elt.parentNode : elt)) {
+    let pos, affinity = 0;
+    if (!elt || !view.dom.contains(elt)) {
         let box = view.dom.getBoundingClientRect();
         if (!inRect(coords, box))
             return null;
@@ -7915,7 +8182,7 @@ function posAtCoords(view, coords) {
     }
     elt = targetKludge(elt, coords);
     if (node) {
-        if (gecko && node.nodeType == 1) {
+        if (gecko && isElt(node)) {
             // Firefox will sometimes return offsets into <input> nodes, which
             // have no actual children, from caretPositionFromPoint (#953)
             offset = Math.min(offset, node.childNodes.length);
@@ -7930,24 +8197,28 @@ function posAtCoords(view, coords) {
         }
         let prev;
         // When clicking above the right side of an uneditable node, Chrome will report a cursor position after that node.
-        if (webkit && offset && node.nodeType == 1 && (prev = node.childNodes[offset - 1]).nodeType == 1 &&
+        if (webkit && offset && isElt(node) && isElt(prev = node.childNodes[offset - 1]) &&
             prev.contentEditable == "false" && prev.getBoundingClientRect().top >= coords.top)
             offset--;
         // Suspiciously specific kludge to work around caret*FromPoint
         // never returning a position at the end of the document
-        if (node == view.dom && offset == node.childNodes.length - 1 && node.lastChild.nodeType == 1 &&
-            coords.top > node.lastChild.getBoundingClientRect().bottom)
+        if (node == view.dom && offset == node.childNodes.length - 1 && isElt(node.lastChild) &&
+            coords.top > node.lastChild.getBoundingClientRect().bottom) {
             pos = view.state.doc.content.size;
-        // Ignore positions directly after a BR, since caret*FromPoint
-        // 'round up' positions that would be more accurately placed
-        // before the BR node.
-        else if (offset == 0 || node.nodeType != 1 || node.childNodes[offset - 1].nodeName != "BR")
-            pos = posFromCaret(view, node, offset, coords);
+            // Ignore positions directly after a BR, since caret*FromPoint
+            // 'round up' positions that would be more accurately placed
+            // before the BR node.
+        }
+        else if (offset == 0 || !isElt(node) || node.childNodes[offset - 1].nodeName != "BR") {
+            let found = posFromCaret(view, node, offset, coords);
+            if (found)
+                ({ pos, affinity } = found);
+        }
     }
     if (pos == null)
-        pos = posFromElement(view, elt, coords);
+        ({ pos, affinity } = posFromElement(view, elt, coords));
     let desc = view.docView.nearestDesc(elt, true);
-    return { pos, inside: desc ? desc.posAtStart - desc.border : -1 };
+    return { pos, inside: desc ? desc.posAtStart - desc.border : -1, affinity };
 }
 function nonZero(rect) {
     return rect.top < rect.bottom || rect.left < rect.right;
@@ -7967,7 +8238,7 @@ const BIDI = /[\u0590-\u05f4\u0600-\u06ff\u0700-\u08ac]/;
 function coordsAtPos(view, pos, side) {
     let { node, offset, atom } = view.docView.domFromPos(pos, side < 0 ? -1 : 1);
     let supportEmptyRange = webkit || gecko;
-    if (node.nodeType == 3) {
+    if (isText(node)) {
         // These browsers support querying empty text ranges. Prefer that in
         // bidi context or when at the end of a node.
         if (supportEmptyRange && (BIDI.test(node.nodeValue) || (side < 0 ? !offset : offset == node.nodeValue.length))) {
@@ -8009,12 +8280,12 @@ function coordsAtPos(view, pos, side) {
     if (!$dom.parent.inlineContent) {
         if (atom == null && offset && (side < 0 || offset == nodeSize(node))) {
             let before = node.childNodes[offset - 1];
-            if (before.nodeType == 1)
+            if (isElt(before))
                 return flattenH(before.getBoundingClientRect(), false);
         }
         if (atom == null && offset < nodeSize(node)) {
             let after = node.childNodes[offset];
-            if (after.nodeType == 1)
+            if (isElt(after))
                 return flattenH(after.getBoundingClientRect(), true);
         }
         return flattenH(node.getBoundingClientRect(), side >= 0);
@@ -8022,10 +8293,10 @@ function coordsAtPos(view, pos, side) {
     // Inline, not in text node (this is not Bidi-safe)
     if (atom == null && offset && (side < 0 || offset == nodeSize(node))) {
         let before = node.childNodes[offset - 1];
-        let target = before.nodeType == 3 ? textRange(before, nodeSize(before) - (supportEmptyRange ? 0 : 1))
+        let target = isText(before) ? textRange(before, nodeSize(before) - (supportEmptyRange ? 0 : 1))
             // BR nodes tend to only return the rectangle before them.
             // Only use them if they are the last element in their parent
-            : before.nodeType == 1 && (before.nodeName != "BR" || !before.nextSibling) ? before : null;
+            : isElt(before) && (before.nodeName != "BR" || !before.nextSibling) ? before : null;
         if (target)
             return flattenV(singleRect(target, 1), false);
     }
@@ -8033,13 +8304,13 @@ function coordsAtPos(view, pos, side) {
         let after = node.childNodes[offset];
         while (after.pmViewDesc && after.pmViewDesc.ignoreForCoords)
             after = after.nextSibling;
-        let target = !after ? null : after.nodeType == 3 ? textRange(after, 0, (supportEmptyRange ? 0 : 1))
-            : after.nodeType == 1 ? after : null;
+        let target = !after ? null : isText(after) ? textRange(after, 0, (supportEmptyRange ? 0 : 1))
+            : isElt(after) ? after : null;
         if (target)
             return flattenV(singleRect(target, -1), true);
     }
     // All else failed, just try to get a rectangle for the target node
-    return flattenV(singleRect(node.nodeType == 3 ? textRange(node) : node, -side), side >= 0);
+    return flattenV(singleRect(isText(node) ? textRange(node) : node, -side), side >= 0);
 }
 function flattenV(rect, left) {
     if (rect.width == 0)
@@ -8089,9 +8360,9 @@ function endOfTextblockVertical(view, state, dir) {
         let coords = coordsAtPos(view, $pos.pos, 1);
         for (let child = dom.firstChild; child; child = child.nextSibling) {
             let boxes;
-            if (child.nodeType == 1)
+            if (isElt(child))
                 boxes = child.getClientRects();
-            else if (child.nodeType == 3)
+            else if (isText(child))
                 boxes = textRange(child, 0, child.nodeValue.length).getClientRects();
             else
                 continue;
@@ -8125,21 +8396,15 @@ function endOfTextblockHorizontal(view, state, dir) {
         // one character, and see if that moves the cursor out of the
         // textblock (or doesn't move it at all, when at the start/end of
         // the document).
-        let { focusNode: oldNode, focusOffset: oldOff, anchorNode, anchorOffset } = view.domSelectionRange();
+        let range = view.domSel.readRange();
         let oldBidiLevel = sel.caretBidiLevel // Only for Firefox
         ;
         sel.modify("move", dir, "character");
         let parentDOM = $head.depth ? view.docView.domAfterPos($head.before()) : view.dom;
-        let { focusNode: newNode, focusOffset: newOff } = view.domSelectionRange();
-        let result = newNode && !parentDOM.contains(newNode.nodeType == 1 ? newNode : newNode.parentNode) ||
-            (oldNode == newNode && oldOff == newOff);
+        let { focusNode: newNode, focusOffset: newOff } = view.domSel.readRange();
+        let result = newNode && !contains(parentDOM, newNode) || (range.focusNode == newNode && range.focusOffset == newOff);
         // Restore the previous selection
-        try {
-            sel.collapse(anchorNode, anchorOffset);
-            if (oldNode && (oldNode != anchorNode || oldOff != anchorOffset) && sel.extend)
-                sel.extend(oldNode, oldOff);
-        }
-        catch (_) { }
+        writeSelection(sel, range);
         if (oldBidiLevel != null)
             sel.caretBidiLevel = oldBidiLevel;
         return result;
@@ -8158,19 +8423,6 @@ function endOfTextblock(view, state, dir) {
         : endOfTextblockHorizontal(view, state, dir);
 }
 
-// View descriptions are data structures that describe the DOM that is
-// used to represent the editor's content. They are used for:
-//
-// - Incremental redrawing when the document changes
-//
-// - Figuring out what part of the document a given DOM position
-//   corresponds to
-//
-// - Wiring in custom implementations of the editing interface for a
-//   given node
-//
-// They form a doubly-linked mutable tree, starting at `view.docView`.
-const NOT_DIRTY = 0, CHILD_DIRTY = 1, CONTENT_DIRTY = 2, NODE_DIRTY = 3;
 // Superclass for the various kinds of descriptions. Defines their
 // basic structure and shared methods.
 class ViewDesc {
@@ -8182,7 +8434,7 @@ class ViewDesc {
         this.children = children;
         this.dom = dom;
         this.contentDOM = contentDOM;
-        this.dirty = NOT_DIRTY;
+        this.damage = 0 /* Damage.None */;
         // An expando property on the DOM node provides a link back to its
         // description.
         dom.pmViewDesc = this;
@@ -8240,7 +8492,7 @@ class ViewDesc {
     localPosFromDOM(dom, offset, bias) {
         // If the DOM position is in the content, use the child desc after
         // it to figure out a position.
-        if (this.contentDOM && this.contentDOM.contains(dom.nodeType == 1 ? dom : dom.parentNode)) {
+        if (this.contentDOM && contains(this.contentDOM, dom)) {
             if (bias < 0) {
                 let domBefore, desc;
                 if (dom == this.contentDOM) {
@@ -8278,7 +8530,13 @@ class ViewDesc {
             atEnd = offset > domIndex(this.contentDOM);
         }
         else if (this.contentDOM && this.contentDOM != this.dom && this.dom.contains(this.contentDOM)) {
-            atEnd = dom.compareDocumentPosition(this.contentDOM) & 2;
+            let rel = dom.compareDocumentPosition(this.contentDOM);
+            if (rel & 16) { // this.contentDOM is inside dom
+                atEnd = offset > Array.from(dom.childNodes).findIndex(n => n.contains(this.contentDOM));
+            }
+            else { // Check if after or before
+                atEnd = !(rel & 4);
+            }
         }
         else if (this.dom.firstChild) {
             if (offset == 0)
@@ -8308,7 +8566,7 @@ class ViewDesc {
             if (desc && (!onlyNodes || desc.node)) {
                 // If dom is outside of this desc's nodeDOM, don't count it.
                 if (first && (nodeDOM = desc.nodeDOM) &&
-                    !(nodeDOM.nodeType == 1 ? nodeDOM.contains(dom.nodeType == 1 ? dom : dom.parentNode) : nodeDOM == dom))
+                    !(isElt(nodeDOM) ? contains(nodeDOM, dom) : nodeDOM == dom))
                     first = false;
                 else
                     return desc;
@@ -8358,7 +8616,7 @@ class ViewDesc {
         let i = 0, offset = 0;
         for (let curPos = 0; i < this.children.length; i++) {
             let child = this.children[i], end = curPos + child.size;
-            if (end > pos || child instanceof TrailingHackViewDesc) {
+            if (end > pos) {
                 offset = pos - curPos;
                 break;
             }
@@ -8368,7 +8626,11 @@ class ViewDesc {
         if (offset)
             return this.children[i].domFromPos(offset - this.children[i].border, side);
         // Go back if there were any zero-length widgets with side >= 0 before this point
-        for (let prev; i && !(prev = this.children[i - 1]).size && prev instanceof WidgetViewDesc && prev.side >= 0; i--) { }
+        for (; i > 0; i--) {
+            let prev = this.children[i - 1];
+            if (prev.size || !(prev instanceof BufferHackViewDesc || prev instanceof WidgetViewDesc && prev.side >= 0))
+                break;
+        }
         // Scan towards the first useable node
         if (side <= 0) {
             let prev, enter = true;
@@ -8445,99 +8707,9 @@ class ViewDesc {
     }
     domAfterPos(pos) {
         let { node, offset } = this.domFromPos(pos, 0);
-        if (node.nodeType != 1 || offset == node.childNodes.length)
+        if (!isElt(node) || offset == node.childNodes.length)
             throw new RangeError("No node after pos " + pos);
         return node.childNodes[offset];
-    }
-    // View descs are responsible for setting any selection that falls
-    // entirely inside of them, so that custom implementations can do
-    // custom things with the selection. Note that this falls apart when
-    // a selection starts in such a node and ends in another, in which
-    // case we just use whatever domFromPos produces as a best effort.
-    setSelection(anchor, head, view, force = false) {
-        // If the selection falls entirely in a child, give it to that child
-        let from = Math.min(anchor, head), to = Math.max(anchor, head);
-        for (let i = 0, offset = 0; i < this.children.length; i++) {
-            let child = this.children[i], end = offset + child.size;
-            if (from > offset && to < end)
-                return child.setSelection(anchor - offset - child.border, head - offset - child.border, view, force);
-            offset = end;
-        }
-        let anchorDOM = this.domFromPos(anchor, anchor ? -1 : 1);
-        let headDOM = head == anchor ? anchorDOM : this.domFromPos(head, head ? -1 : 1);
-        let domSel = view.root.getSelection();
-        let selRange = view.domSelectionRange();
-        let brKludge = false;
-        // On Firefox, using Selection.collapse to put the cursor after a
-        // BR node for some reason doesn't always work (#1073). On Safari,
-        // the cursor sometimes inexplicable visually lags behind its
-        // reported position in such situations (#1092).
-        if ((gecko || safari) && anchor == head) {
-            let { node, offset } = anchorDOM;
-            if (node.nodeType == 3) {
-                brKludge = !!(offset && node.nodeValue[offset - 1] == "\n");
-                // Issue #1128
-                if (brKludge && offset == node.nodeValue.length) {
-                    for (let scan = node, after; scan; scan = scan.parentNode) {
-                        if (after = scan.nextSibling) {
-                            if (after.nodeName == "BR")
-                                anchorDOM = headDOM = { node: after.parentNode, offset: domIndex(after) + 1 };
-                            break;
-                        }
-                        let desc = scan.pmViewDesc;
-                        if (desc && desc.node && desc.node.isBlock)
-                            break;
-                    }
-                }
-            }
-            else {
-                let prev = node.childNodes[offset - 1];
-                brKludge = prev && (prev.nodeName == "BR" || prev.contentEditable == "false");
-            }
-        }
-        // Firefox can act strangely when the selection is in front of an
-        // uneditable node. See #1163 and https://bugzilla.mozilla.org/show_bug.cgi?id=1709536
-        if (gecko && selRange.focusNode && selRange.focusNode != headDOM.node && selRange.focusNode.nodeType == 1) {
-            let after = selRange.focusNode.childNodes[selRange.focusOffset];
-            if (after && after.contentEditable == "false")
-                force = true;
-        }
-        if (!(force || brKludge && safari) &&
-            isEquivalentPosition(anchorDOM.node, anchorDOM.offset, selRange.anchorNode, selRange.anchorOffset) &&
-            isEquivalentPosition(headDOM.node, headDOM.offset, selRange.focusNode, selRange.focusOffset))
-            return;
-        // Selection.extend can be used to create an 'inverted' selection
-        // (one where the focus is before the anchor), but not all
-        // browsers support it yet.
-        let domSelExtended = false;
-        if ((domSel.extend || anchor == head) && !(brKludge && gecko)) {
-            domSel.collapse(anchorDOM.node, anchorDOM.offset);
-            try {
-                if (anchor != head)
-                    domSel.extend(headDOM.node, headDOM.offset);
-                domSelExtended = true;
-            }
-            catch (_) {
-                // In some cases with Chrome the selection is empty after calling
-                // collapse, even when it should be valid. This appears to be a bug, but
-                // it is difficult to isolate. If this happens fallback to the old path
-                // without using extend.
-                // Similarly, this could crash on Safari if the editor is hidden, and
-                // there was no selection.
-            }
-        }
-        if (!domSelExtended) {
-            if (anchor > head) {
-                let tmp = anchorDOM;
-                anchorDOM = headDOM;
-                headDOM = tmp;
-            }
-            let range = document.createRange();
-            range.setEnd(headDOM.node, headDOM.offset);
-            range.setStart(anchorDOM.node, anchorDOM.offset);
-            domSel.removeAllRanges();
-            domSel.addRange(range);
-        }
     }
     ignoreMutation(mutation) {
         return !this.contentDOM && mutation.type != "selection";
@@ -8545,37 +8717,19 @@ class ViewDesc {
     get contentLost() {
         return this.contentDOM && this.contentDOM != this.dom && !this.dom.contains(this.contentDOM);
     }
-    // Remove a subtree of the element tree that has been touched
-    // by a DOM change, so that the next update will redraw it.
-    markDirty(from, to) {
-        for (let offset = 0, i = 0; i < this.children.length; i++) {
-            let child = this.children[i], end = offset + child.size;
-            if (offset == end ? from <= end && to >= offset : from < end && to > offset) {
-                let startInside = offset + child.border, endInside = end - child.border;
-                if (from >= startInside && to <= endInside) {
-                    this.dirty = from == offset || to == end ? CONTENT_DIRTY : CHILD_DIRTY;
-                    if (from == startInside && to == endInside &&
-                        (child.contentLost || child.dom.parentNode != this.contentDOM))
-                        child.dirty = NODE_DIRTY;
-                    else
-                        child.markDirty(from - startInside, to - startInside);
-                    return;
-                }
-                else {
-                    child.dirty = child.dom == child.contentDOM && child.dom.parentNode == this.contentDOM && !child.children.length
-                        ? CONTENT_DIRTY : NODE_DIRTY;
-                }
-            }
-            offset = end;
+    markDamage(damage) {
+        if (damage) {
+            this.damage |= damage;
+            this.markParentDamage();
         }
-        this.dirty = CONTENT_DIRTY;
     }
-    markParentsDirty() {
-        let level = 1;
-        for (let node = this.parent; node; node = node.parent, level++) {
-            let dirty = level == 1 ? CONTENT_DIRTY : CHILD_DIRTY;
-            if (node.dirty < dirty)
-                node.dirty = dirty;
+    markParentDamage() {
+        for (let cur = this;;) {
+            let { parent } = cur;
+            if (!parent || (parent.damage & 1 /* Damage.Child */))
+                break;
+            parent.damage |= 1 /* Damage.Child */;
+            cur = parent;
         }
     }
     get domAtom() { return false; }
@@ -8596,14 +8750,14 @@ class WidgetViewDesc extends ViewDesc {
                     return self.parent.posBeforeChild(self);
             });
         if (!widget.type.spec.raw) {
-            if (dom.nodeType != 1) {
-                let wrap = document.createElement("span");
-                wrap.appendChild(dom);
-                dom = wrap;
+            let elt = isElt(dom) ? dom : document.createElement("span");
+            if (elt != dom) {
+                elt.appendChild(dom);
+                dom = elt;
             }
-            if (!dom.hasAttribute("contenteditable"))
-                dom.contentEditable = "false";
-            dom.classList.add("ProseMirror-widget");
+            if (!elt.hasAttribute("contenteditable"))
+                elt.contentEditable = "false";
+            elt.classList.add("ProseMirror-widget");
         }
         super(parent, [], dom, null);
         this.widget = widget;
@@ -8611,7 +8765,7 @@ class WidgetViewDesc extends ViewDesc {
         self = this;
     }
     matchesWidget(widget) {
-        return this.dirty == NOT_DIRTY && widget.type.eq(this.widget.type);
+        return !this.damage && widget.type.eq(this.widget.type);
     }
     parseRule() { return { ignore: true }; }
     stopEvent(event) {
@@ -8645,7 +8799,7 @@ class CompositionViewDesc extends ViewDesc {
         return { node: this.textDOM, offset: pos };
     }
     ignoreMutation(mut) {
-        return mut.type === 'characterData' && mut.target.nodeValue == mut.oldValue;
+        return mut.type === "characterData" && mut.target.nodeValue == mut.oldValue;
     }
 }
 // A mark desc represents a mark. May have multiple children,
@@ -8667,22 +8821,15 @@ class MarkViewDesc extends ViewDesc {
         return new MarkViewDesc(parent, mark, spec.dom, spec.contentDOM || spec.dom, spec);
     }
     parseRule() {
-        if ((this.dirty & NODE_DIRTY) || this.mark.type.spec.reparseInView)
+        if ((this.damage & 4 /* Damage.Structure */) || this.mark.type.spec.reparseInView)
             return null;
         return { mark: this.mark.type.name, attrs: this.mark.attrs, contentElement: this.contentDOM };
     }
-    matchesMark(mark) { return this.dirty != NODE_DIRTY && this.mark.eq(mark); }
-    markDirty(from, to) {
-        super.markDirty(from, to);
-        // Move dirty info to nearest node view
-        if (this.dirty != NOT_DIRTY) {
-            let parent = this.parent;
-            while (!parent.node)
-                parent = parent.parent;
-            if (parent.dirty < this.dirty)
-                parent.dirty = this.dirty;
-            this.dirty = NOT_DIRTY;
-        }
+    matchesMark(mark) { return !(this.damage & 4 /* Damage.Structure */) && this.mark.eq(mark); }
+    markDamage(damage) {
+        var _a;
+        this.damage |= damage;
+        (_a = this.parent) === null || _a === void 0 ? void 0 : _a.markDamage(2 /* Damage.ChildList */);
     }
     slice(from, to, view) {
         let copy = MarkViewDesc.create(this.parent, this.mark, true, view);
@@ -8739,7 +8886,7 @@ class NodeViewDesc extends ViewDesc {
         if (node.isText) {
             if (!dom)
                 dom = document.createTextNode(node.text);
-            else if (dom.nodeType != 3)
+            else if (!isText(dom))
                 throw new RangeError("Text must be rendered as a DOM text node");
         }
         else if (!dom) {
@@ -8791,7 +8938,7 @@ class NodeViewDesc extends ViewDesc {
             }
             if (!rule.contentElement) {
                 let found = addedNodes &&
-                    addedNodes.find(n => n.nodeType == 1 && addedNodes.indexOf(n.parentNode) < 0 && this.dom.contains(n));
+                    addedNodes.find(n => isElt(n) && addedNodes.indexOf(n.parentNode) < 0 && this.dom.contains(n));
                 if (found)
                     rule.contentElement = found;
                 else
@@ -8801,7 +8948,7 @@ class NodeViewDesc extends ViewDesc {
         return rule;
     }
     matchesNode(node, outerDeco, innerDeco) {
-        return this.dirty == NOT_DIRTY && node.eq(this.node) &&
+        return !this.damage && node.eq(this.node) &&
             sameOuterDeco(outerDeco, this.outerDeco) && innerDeco.eq(this.innerDeco);
     }
     get size() { return this.node.nodeSize; }
@@ -8816,6 +8963,7 @@ class NodeViewDesc extends ViewDesc {
         let localComposition = composition && composition.pos > -1 ? composition : null;
         let compositionInChild = composition && composition.pos < 0;
         let updater = new ViewTreeUpdater(this, localComposition && localComposition.node, view);
+        let addBuffers = this.node.inlineContent, atBufferPos = addBuffers && this.node.isBlock;
         iterDeco(this.node, this.innerDeco, (widget, i, insideNode) => {
             if (widget.spec.marks)
                 updater.syncToMarks(widget.spec.marks, inline, view, i);
@@ -8827,19 +8975,23 @@ class NodeViewDesc extends ViewDesc {
         }, (child, outerDeco, innerDeco, i) => {
             // Make sure the wrapping mark descs match the node's marks.
             updater.syncToMarks(child.marks, inline, view, i);
+            if (atBufferPos && child.isAtom && !child.isText)
+                updater.addHackNode("IMG", updater.top);
             // Try several strategies for drawing this node
             let compIndex;
             if (updater.findNodeMatch(child, outerDeco, innerDeco, i)) ;
             else if (compositionInChild && view.state.selection.from > off &&
                 view.state.selection.to < off + child.nodeSize &&
                 (compIndex = updater.findIndexWithChild(composition.node)) > -1 &&
-                updater.updateNodeAt(child, outerDeco, innerDeco, compIndex, view)) ;
+                updater.updateNodeAt(child, outerDeco, innerDeco, compIndex, view, off)) ;
             else if (updater.updateNextNode(child, outerDeco, innerDeco, view, i, off)) ;
             else {
                 // Add it as a new view
                 updater.addNode(child, outerDeco, innerDeco, view, off);
             }
             off += child.nodeSize;
+            if (addBuffers)
+                atBufferPos = child.isAtom && !child.isText;
         });
         // Drop all remaining descs after the current position.
         updater.syncToMarks([], inline, view, 0);
@@ -8847,7 +8999,7 @@ class NodeViewDesc extends ViewDesc {
             updater.addTextblockHacks();
         updater.destroyRest();
         // Sync the DOM if anything changed
-        if (updater.changed || this.dirty == CONTENT_DIRTY) {
+        if (updater.changed || (this.damage & 2 /* Damage.ChildList */)) {
             // May have to protect focused DOM from being changed if a composition is active
             if (localComposition)
                 this.protectLocalComposition(view, localComposition);
@@ -8899,26 +9051,26 @@ class NodeViewDesc extends ViewDesc {
         this.children = replaceNodes(this.children, pos, pos + text.length, view, desc);
     }
     // If this desc must be updated to match the given node decoration,
-    // do so and return true.
-    update(node, outerDeco, innerDeco, view) {
-        if (this.dirty == NODE_DIRTY ||
-            !node.sameMarkup(this.node))
+    // do so and return true. pos is the position before the node, or -1
+    // for the document.
+    update(node, outerDeco, innerDeco, view, pos) {
+        if ((this.damage & 4 /* Damage.Structure */) || !node.sameMarkup(this.node))
             return false;
-        this.updateInner(node, outerDeco, innerDeco, view);
+        this.updateInner(node, outerDeco, innerDeco, view, pos);
         return true;
     }
-    updateInner(node, outerDeco, innerDeco, view) {
+    updateInner(node, outerDeco, innerDeco, view, pos) {
         this.updateOuterDeco(outerDeco);
         this.node = node;
         this.innerDeco = innerDeco;
         if (this.contentDOM)
-            this.updateChildren(view, this.posAtStart);
-        this.dirty = NOT_DIRTY;
+            this.updateChildren(view, pos + 1);
+        this.damage = 0 /* Damage.None */;
     }
     updateOuterDeco(outerDeco) {
         if (sameOuterDeco(outerDeco, this.outerDeco))
             return;
-        let needsWrap = this.nodeDOM.nodeType != 1;
+        let needsWrap = !isElt(this.nodeDOM);
         let oldDOM = this.dom;
         this.dom = patchOuterDeco(this.dom, this.nodeDOM, computeOuterDeco(this.outerDeco, this.node, needsWrap), computeOuterDeco(outerDeco, this.node, needsWrap));
         if (this.dom != oldDOM) {
@@ -8929,7 +9081,7 @@ class NodeViewDesc extends ViewDesc {
     }
     // Mark this node as being the selected node.
     selectNode() {
-        if (this.nodeDOM.nodeType == 1) {
+        if (isElt(this.nodeDOM)) {
             this.nodeDOM.classList.add("ProseMirror-selectednode");
             if (this.contentDOM || !this.node.type.spec.draggable)
                 this.nodeDOM.draggable = true;
@@ -8937,7 +9089,7 @@ class NodeViewDesc extends ViewDesc {
     }
     // Remove selected node marking from this node.
     deselectNode() {
-        if (this.nodeDOM.nodeType == 1) {
+        if (isElt(this.nodeDOM)) {
             this.nodeDOM.classList.remove("ProseMirror-selectednode");
             if (this.contentDOM || !this.node.type.spec.draggable)
                 this.nodeDOM.removeAttribute("draggable");
@@ -8947,8 +9099,11 @@ class NodeViewDesc extends ViewDesc {
 }
 // Create a view desc for the top-level document node, to be exported
 // and used by the view class.
-function docViewDesc(doc, outerDeco, innerDeco, dom, view) {
-    applyOuterDeco(dom, outerDeco, doc);
+function docViewDesc(doc, outerDeco, innerDeco, dom, view, prevOuterDeco) {
+    if (!prevOuterDeco)
+        applyOuterDeco(dom, outerDeco, doc);
+    else
+        patchOuterDeco(dom, dom, computeOuterDeco(prevOuterDeco, doc, false), computeOuterDeco(outerDeco, doc, false));
     let docView = new NodeViewDesc(undefined, doc, outerDeco, innerDeco, dom, dom, dom);
     if (docView.contentDOM)
         docView.updateChildren(view, 0);
@@ -8965,17 +9120,17 @@ class TextViewDesc extends NodeViewDesc {
         return { skip: (skip || true) };
     }
     update(node, outerDeco, innerDeco, view) {
-        if (this.dirty == NODE_DIRTY || (this.dirty != NOT_DIRTY && !this.inParent()) ||
+        if ((this.damage & 4 /* Damage.Structure */) || (this.damage && !this.inParent()) ||
             !node.sameMarkup(this.node))
             return false;
         this.updateOuterDeco(outerDeco);
-        if ((this.dirty != NOT_DIRTY || node.text != this.node.text) && node.text != this.nodeDOM.nodeValue) {
+        if (((this.damage & 8 /* Damage.Text */) || node.text != this.node.text) && node.text != this.nodeDOM.nodeValue) {
             this.nodeDOM.nodeValue = node.text;
             if (view.trackWrites == this.nodeDOM)
                 view.trackWrites = null;
         }
         this.node = node;
-        this.dirty = NOT_DIRTY;
+        this.damage = 0 /* Damage.None */;
         return true;
     }
     inParent() {
@@ -8994,25 +9149,20 @@ class TextViewDesc extends NodeViewDesc {
         return super.localPosFromDOM(dom, offset, bias);
     }
     ignoreMutation(mutation) {
-        return mutation.type != "characterData" && mutation.type != "selection";
+        return false;
     }
     slice(from, to, _view) {
         let node = this.node.cut(from, to), dom = document.createTextNode(node.text);
         return new TextViewDesc(this.parent, node, this.outerDeco, this.innerDeco, dom, dom);
     }
-    markDirty(from, to) {
-        super.markDirty(from, to);
-        if (this.dom != this.nodeDOM && (from == 0 || to == this.nodeDOM.nodeValue.length))
-            this.dirty = NODE_DIRTY;
-    }
     get domAtom() { return false; }
     isText(text) { return this.node.text == text; }
 }
-// A dummy desc used to tag trailing BR or IMG nodes created to work
+// A dummy desc used to tag extra BR or IMG nodes created to work
 // around contentEditable terribleness.
-class TrailingHackViewDesc extends ViewDesc {
+class BufferHackViewDesc extends ViewDesc {
     parseRule() { return { ignore: true }; }
-    matchesHack(nodeName) { return this.dirty == NOT_DIRTY && this.dom.nodeName == nodeName; }
+    matchesHack(nodeName) { return !this.damage && this.dom.nodeName == nodeName; }
     get domAtom() { return true; }
     get ignoreForCoords() { return this.dom.nodeName == "IMG"; }
 }
@@ -9027,20 +9177,20 @@ class CustomNodeViewDesc extends NodeViewDesc {
     // A custom `update` method gets to decide whether the update goes
     // through. If it does, and there's a `contentDOM` node, our logic
     // updates the children.
-    update(node, outerDeco, innerDeco, view) {
-        if (this.dirty == NODE_DIRTY)
+    update(node, outerDeco, innerDeco, view, pos) {
+        if (this.damage & 4 /* Damage.Structure */)
             return false;
         if (this.spec.update && (this.node.type == node.type || this.spec.multiType)) {
             let result = this.spec.update(node, outerDeco, innerDeco);
             if (result)
-                this.updateInner(node, outerDeco, innerDeco, view);
+                this.updateInner(node, outerDeco, innerDeco, view, pos);
             return result;
         }
         else if (!this.contentDOM && !node.isLeaf) {
             return false;
         }
         else {
-            return super.update(node, outerDeco, innerDeco, view);
+            return super.update(node, outerDeco, innerDeco, view, pos);
         }
     }
     selectNode() {
@@ -9048,10 +9198,6 @@ class CustomNodeViewDesc extends NodeViewDesc {
     }
     deselectNode() {
         this.spec.deselectNode ? this.spec.deselectNode() : super.deselectNode();
-    }
-    setSelection(anchor, head, view, force) {
-        this.spec.setSelection ? this.spec.setSelection(anchor, head, view.root)
-            : super.setSelection(anchor, head, view, force);
     }
     destroy() {
         if (this.spec.destroy)
@@ -9183,7 +9329,7 @@ function patchAttributes(dom, prev, cur) {
     }
 }
 function applyOuterDeco(dom, deco, node) {
-    return patchOuterDeco(dom, dom, noDeco, computeOuterDeco(deco, node, dom.nodeType != 1));
+    return patchOuterDeco(dom, dom, noDeco, computeOuterDeco(deco, node, !isElt(dom)));
 }
 function sameOuterDeco(a, b) {
     if (a.length != b.length)
@@ -9241,7 +9387,7 @@ class ViewTreeUpdater {
             keep++;
         while (keep < depth) {
             this.destroyRest();
-            this.top.dirty = NOT_DIRTY;
+            this.top.damage = 0 /* Damage.None */;
             this.index = this.stack.pop();
             this.top = this.stack.pop();
             depth--;
@@ -9263,7 +9409,7 @@ class ViewTreeUpdater {
             // re-creating its DOM.
             if (found < 0 && this.index < this.top.children.length) {
                 let cur = this.top.children[this.index];
-                if (cur instanceof MarkViewDesc && cur.dirty != NODE_DIRTY &&
+                if (cur instanceof MarkViewDesc && !(cur.damage & 4 /* Damage.Structure */) &&
                     cur.mark.type == marks[depth].type && cur.spec.update &&
                     !this.isLocked(cur.dom) && cur.spec.update(marks[depth])) {
                     cur.mark = marks[depth];
@@ -9312,11 +9458,11 @@ class ViewTreeUpdater {
         this.index++;
         return true;
     }
-    updateNodeAt(node, outerDeco, innerDeco, index, view) {
+    updateNodeAt(node, outerDeco, innerDeco, index, view, pos) {
         let child = this.top.children[index];
-        if (child.dirty == NODE_DIRTY && child.dom == child.contentDOM)
-            child.dirty = CONTENT_DIRTY;
-        if (!child.update(node, outerDeco, innerDeco, view))
+        if ((child.damage & 4 /* Damage.Structure */) && child.dom == child.contentDOM)
+            child.damage = 2 /* Damage.ChildList */;
+        if (!child.update(node, outerDeco, innerDeco, view, pos))
             return false;
         this.destroyBetween(this.index, index);
         this.index++;
@@ -9354,8 +9500,8 @@ class ViewTreeUpdater {
                 // and whose decorations match the new ones.
                 let locked = this.isLocked(nextDOM) &&
                     !(node.isText && next.node && next.node.isText && next.nodeDOM.nodeValue == node.text &&
-                        next.dirty != NODE_DIRTY && sameOuterDeco(outerDeco, next.outerDeco));
-                if (!locked && next.update(node, outerDeco, innerDeco, view)) {
+                        !(next.damage & 4 /* Damage.Structure */) && sameOuterDeco(outerDeco, next.outerDeco));
+                if (!locked && next.update(node, outerDeco, innerDeco, view, pos)) {
                     this.destroyBetween(this.index, i);
                     if (next.dom != nextDOM)
                         this.changed = true;
@@ -9366,9 +9512,9 @@ class ViewTreeUpdater {
                     this.destroyBetween(this.index, i);
                     this.top.children[this.index] = updated;
                     if (updated.contentDOM) {
-                        updated.dirty = CONTENT_DIRTY;
+                        updated.damage |= 2 /* Damage.ChildList */;
                         updated.updateChildren(view, pos + 1);
-                        updated.dirty = NOT_DIRTY;
+                        updated.damage = 0 /* Damage.None */;
                     }
                     this.changed = true;
                     this.index++;
@@ -9382,7 +9528,7 @@ class ViewTreeUpdater {
     // When a node with content is replaced by a different node with
     // identical content, move over its children.
     recreateWrapper(next, node, outerDeco, innerDeco, view, pos) {
-        if (next.dirty || node.isAtom || !next.children.length ||
+        if ((next.damage & (2 /* Damage.ChildList */ | 1 /* Damage.Child */)) || node.isAtom || !next.children.length ||
             !next.node.content.eq(node.content) ||
             !sameOuterDeco(outerDeco, next.outerDeco) || !innerDeco.eq(next.innerDeco))
             return null;
@@ -9446,7 +9592,7 @@ class ViewTreeUpdater {
             }
             if (nodeName == "BR")
                 dom.className = "ProseMirror-trailingBreak";
-            let hack = new TrailingHackViewDesc(this.top, [], dom, null);
+            let hack = new BufferHackViewDesc(this.top, [], dom, null);
             if (parent != this.top)
                 parent.children.push(hack);
             else
@@ -9455,14 +9601,14 @@ class ViewTreeUpdater {
         }
     }
     isLocked(node) {
-        return this.lock && (node == this.lock || node.nodeType == 1 && node.contains(this.lock.parentNode));
+        return this.lock && (node == this.lock || isElt(node) && node.contains(this.lock.parentNode));
     }
 }
 // Iterate from the end of the fragment and array of descs to find
 // directly matching ones, in order to avoid overeagerly reusing those
 // for other nodes.
 function preMatch(frag, parentDesc) {
-    let curDesc = parentDesc, descI = curDesc.children.length;
+    let curDesc = parentDesc, descI = curDesc.children.length, stack = [];
     let fI = frag.childCount, matched = new Map, matches = [];
     outer: while (fI > 0) {
         let desc;
@@ -9470,6 +9616,7 @@ function preMatch(frag, parentDesc) {
             if (descI) {
                 let next = curDesc.children[descI - 1];
                 if (next instanceof MarkViewDesc) {
+                    stack.push(descI - 1);
                     curDesc = next;
                     descI = next.children.length;
                 }
@@ -9483,7 +9630,7 @@ function preMatch(frag, parentDesc) {
                 break outer;
             }
             else {
-                descI = curDesc.parent.children.indexOf(curDesc);
+                descI = stack.pop();
                 curDesc = curDesc.parent;
             }
         }
@@ -9644,223 +9791,6 @@ function replaceNodes(nodes, from, to, view, replacement) {
     return result;
 }
 
-function selectionFromDOM(view, origin = null) {
-    let domSel = view.domSelectionRange(), doc = view.state.doc;
-    if (!domSel.focusNode)
-        return null;
-    let nearestDesc = view.docView.nearestDesc(domSel.focusNode), inWidget = nearestDesc && nearestDesc.size == 0;
-    let head = view.docView.posFromDOM(domSel.focusNode, domSel.focusOffset, 1);
-    if (head < 0)
-        return null;
-    let $head = doc.resolve(head), anchor, selection;
-    if (selectionCollapsed(domSel)) {
-        anchor = head;
-        while (nearestDesc && !nearestDesc.node)
-            nearestDesc = nearestDesc.parent;
-        let nearestDescNode = nearestDesc.node;
-        if (nearestDesc && nearestDescNode.isAtom && NodeSelection.isSelectable(nearestDescNode) && nearestDesc.parent
-            && !(nearestDescNode.isInline && isOnEdge(domSel.focusNode, domSel.focusOffset, nearestDesc.dom))) {
-            let pos = nearestDesc.posBefore;
-            selection = new NodeSelection(head == pos ? $head : doc.resolve(pos));
-        }
-    }
-    else {
-        if (domSel instanceof view.dom.ownerDocument.defaultView.Selection && domSel.rangeCount > 1) {
-            let min = head, max = head;
-            for (let i = 0; i < domSel.rangeCount; i++) {
-                let range = domSel.getRangeAt(i);
-                min = Math.min(min, view.docView.posFromDOM(range.startContainer, range.startOffset, 1));
-                max = Math.max(max, view.docView.posFromDOM(range.endContainer, range.endOffset, -1));
-            }
-            if (min < 0)
-                return null;
-            [anchor, head] = max == view.state.selection.anchor ? [max, min] : [min, max];
-            $head = doc.resolve(head);
-        }
-        else {
-            anchor = view.docView.posFromDOM(domSel.anchorNode, domSel.anchorOffset, 1);
-        }
-        if (anchor < 0)
-            return null;
-    }
-    let $anchor = doc.resolve(anchor);
-    if (!selection) {
-        let bias = origin == "pointer" || (view.state.selection.head < $head.pos && !inWidget) ? 1 : -1;
-        selection = selectionBetween(view, $anchor, $head, bias);
-    }
-    return selection;
-}
-function editorOwnsSelection(view) {
-    return view.editable ? view.hasFocus() :
-        hasSelection(view) && document.activeElement && document.activeElement.contains(view.dom);
-}
-function selectionToDOM(view, force = false) {
-    let sel = view.state.selection;
-    syncNodeSelection(view, sel);
-    if (!editorOwnsSelection(view))
-        return;
-    // Need to delay selection normalization during a native selection
-    // drag on Chrome, or it will cause further dragging to glitch.
-    let mouseDown = view.input.mouseDown;
-    if (!force && chrome && mouseDown) {
-        let domSel = view.domSelectionRange(), curSel = view.domObserver.currentSelection;
-        if (domSel.anchorNode && curSel.anchorNode &&
-            isEquivalentPosition(domSel.anchorNode, domSel.anchorOffset, curSel.anchorNode, curSel.anchorOffset) &&
-            mouseDown.delaySelUpdate()) {
-            view.domObserver.setCurSelection();
-            return;
-        }
-    }
-    view.domObserver.disconnectSelection();
-    if (view.cursorWrapper) {
-        selectCursorWrapper(view);
-    }
-    else {
-        let { anchor, head } = sel, resetEditableFrom, resetEditableTo;
-        if (brokenSelectBetweenUneditable && !(sel instanceof TextSelection)) {
-            if (!sel.$from.parent.inlineContent)
-                resetEditableFrom = temporarilyEditableNear(view, sel.from);
-            if (!sel.empty && !sel.$from.parent.inlineContent)
-                resetEditableTo = temporarilyEditableNear(view, sel.to);
-        }
-        view.docView.setSelection(anchor, head, view, force);
-        if (brokenSelectBetweenUneditable) {
-            if (resetEditableFrom)
-                resetEditable(resetEditableFrom);
-            if (resetEditableTo)
-                resetEditable(resetEditableTo);
-        }
-        if (sel.visible) {
-            view.dom.classList.remove("ProseMirror-hideselection");
-        }
-        else {
-            view.dom.classList.add("ProseMirror-hideselection");
-            if ("onselectionchange" in document)
-                removeClassOnSelectionChange(view);
-        }
-    }
-    view.domObserver.setCurSelection();
-    view.domObserver.connectSelection();
-}
-// Kludge to work around Webkit not allowing a selection to start/end
-// between non-editable block nodes. We briefly make something
-// editable, set the selection, then set it uneditable again.
-const brokenSelectBetweenUneditable = safari || chrome && chrome_version < 63;
-function temporarilyEditableNear(view, pos) {
-    let { node, offset } = view.docView.domFromPos(pos, 0);
-    let after = offset < node.childNodes.length ? node.childNodes[offset] : null;
-    let before = offset ? node.childNodes[offset - 1] : null;
-    if (safari && after && after.contentEditable == "false")
-        return setEditable(after);
-    if ((!after || after.contentEditable == "false") &&
-        (!before || before.contentEditable == "false")) {
-        if (after)
-            return setEditable(after);
-        else if (before)
-            return setEditable(before);
-    }
-}
-function setEditable(element) {
-    element.contentEditable = "true";
-    if (safari && element.draggable) {
-        element.draggable = false;
-        element.wasDraggable = true;
-    }
-    return element;
-}
-function resetEditable(element) {
-    element.contentEditable = "false";
-    if (element.wasDraggable) {
-        element.draggable = true;
-        element.wasDraggable = null;
-    }
-}
-function removeClassOnSelectionChange(view) {
-    let doc = view.dom.ownerDocument;
-    doc.removeEventListener("selectionchange", view.input.hideSelectionGuard);
-    let domSel = view.domSelectionRange();
-    let node = domSel.anchorNode, offset = domSel.anchorOffset;
-    doc.addEventListener("selectionchange", view.input.hideSelectionGuard = () => {
-        if (domSel.anchorNode != node || domSel.anchorOffset != offset) {
-            doc.removeEventListener("selectionchange", view.input.hideSelectionGuard);
-            setTimeout(() => {
-                if (!editorOwnsSelection(view) || view.state.selection.visible)
-                    view.dom.classList.remove("ProseMirror-hideselection");
-            }, 20);
-        }
-    });
-}
-function selectCursorWrapper(view) {
-    let domSel = view.domSelection();
-    if (!domSel)
-        return;
-    let node = view.cursorWrapper.dom, img = node.nodeName == "IMG";
-    if (img)
-        domSel.collapse(node.parentNode, domIndex(node) + 1);
-    else
-        domSel.collapse(node, 0);
-    // Kludge to kill 'control selection' in IE11 when selecting an
-    // invisible cursor wrapper, since that would result in those weird
-    // resize handles and a selection that considers the absolutely
-    // positioned wrapper, rather than the root editable node, the
-    // focused element.
-    if (!img && !view.state.selection.visible && ie$1 && ie_version <= 11) {
-        node.disabled = true;
-        node.disabled = false;
-    }
-}
-function syncNodeSelection(view, sel) {
-    if (sel instanceof NodeSelection) {
-        let desc = view.docView.descAt(sel.from);
-        if (desc != view.lastSelectedViewDesc) {
-            clearNodeSelection(view);
-            if (desc)
-                desc.selectNode();
-            view.lastSelectedViewDesc = desc;
-        }
-    }
-    else {
-        clearNodeSelection(view);
-    }
-}
-// Clear all DOM statefulness of the last node selection.
-function clearNodeSelection(view) {
-    if (view.lastSelectedViewDesc) {
-        if (view.lastSelectedViewDesc.parent)
-            view.lastSelectedViewDesc.deselectNode();
-        view.lastSelectedViewDesc = undefined;
-    }
-}
-function selectionBetween(view, $anchor, $head, bias) {
-    return view.someProp("createSelectionBetween", f => f(view, $anchor, $head))
-        || TextSelection.between($anchor, $head, bias);
-}
-function hasFocusAndSelection(view) {
-    if (view.editable && !view.hasFocus())
-        return false;
-    return hasSelection(view);
-}
-function hasSelection(view) {
-    let sel = view.domSelectionRange();
-    if (!sel.anchorNode)
-        return false;
-    try {
-        // Firefox will raise 'permission denied' errors when accessing
-        // properties of `sel.anchorNode` when it's in a generated CSS
-        // element.
-        return view.dom.contains(sel.anchorNode.nodeType == 3 ? sel.anchorNode.parentNode : sel.anchorNode) &&
-            (view.editable || view.dom.contains(sel.focusNode.nodeType == 3 ? sel.focusNode.parentNode : sel.focusNode));
-    }
-    catch (_) {
-        return false;
-    }
-}
-function anchorInRightPlace(view) {
-    let anchorDOM = view.docView.domFromPos(view.state.selection.anchor, 0);
-    let domSel = view.domSelectionRange();
-    return isEquivalentPosition(anchorDOM.node, anchorDOM.offset, domSel.anchorNode, domSel.anchorOffset);
-}
-
 function moveSelectionBlock(state, dir) {
     let { $anchor, $head } = state.selection;
     let $side = dir > 0 ? $anchor.max($head) : $anchor.min($head);
@@ -9890,7 +9820,7 @@ function selectHorizontally(view, dir, mods) {
                 return apply(view, next);
             return false;
         }
-        else if (!(mac$3 && mods.indexOf("m") > -1)) {
+        else if (!mac$3 || mods.indexOf("m") < 0) {
             let $head = sel.$head, node = $head.textOffset ? null : dir < 0 ? $head.nodeBefore : $head.nodeAfter, desc;
             if (!node || node.isText)
                 return false;
@@ -9900,14 +9830,13 @@ function selectHorizontally(view, dir, mods) {
             if (NodeSelection.isSelectable(node)) {
                 return apply(view, new NodeSelection(dir < 0 ? view.state.doc.resolve($head.pos - node.nodeSize) : $head));
             }
-            else if (webkit) {
-                // Chrome and Safari will introduce extra pointless cursor
-                // positions around inline uneditable nodes, so we have to
-                // take over and move the cursor past them (#937)
-                return apply(view, new TextSelection(view.state.doc.resolve(dir < 0 ? nodePos : nodePos + node.nodeSize)));
-            }
             else {
-                return false;
+                // Chrome and Safari will introduce extra pointless cursor
+                // positions around inline uneditable nodes (#937), and
+                // Firefox will sometimes just plain refuse to move across
+                // them (#1592), so in this situation we move the cursor
+                // ourselves.
+                return apply(view, new TextSelection(view.state.doc.resolve(dir < 0 ? nodePos : nodePos + node.nodeSize)));
             }
         }
     }
@@ -9921,12 +9850,10 @@ function selectHorizontally(view, dir, mods) {
         return false;
     }
 }
-function nodeLen(node) {
-    return node.nodeType == 3 ? node.nodeValue.length : node.childNodes.length;
-}
 function isIgnorable(dom, dir) {
     let desc = dom.pmViewDesc;
-    return desc && desc.size == 0 && (dir < 0 || dom.nextSibling || dom.nodeName != "BR");
+    return desc ? desc.size == 0 && (dir < 0 || dom.nextSibling || dom.nodeName != "BR")
+        : isElt(dom) && dom.contentEditable == "false";
 }
 function skipIgnoredNodes(view, dir) {
     return dir < 0 ? skipIgnoredNodesBefore(view) : skipIgnoredNodesAfter(view);
@@ -9934,7 +9861,7 @@ function skipIgnoredNodes(view, dir) {
 // Make sure the cursor isn't directly after one or more ignored
 // nodes, which will confuse the browser's cursor motion logic.
 function skipIgnoredNodesBefore(view) {
-    let sel = view.domSelectionRange();
+    let sel = view.domSel.readRange();
     let node = sel.focusNode, offset = sel.focusOffset;
     if (!node)
         return;
@@ -9942,25 +9869,23 @@ function skipIgnoredNodesBefore(view) {
     // Gecko will do odd things when the selection is directly in front
     // of a non-editable node, so in that case, move it into the next
     // node if possible. Issue prosemirror/prosemirror#832.
-    if (gecko && node.nodeType == 1 && offset < nodeLen(node) && isIgnorable(node.childNodes[offset], -1))
+    if (gecko && isElt(node) && offset < nodeSize(node) && isIgnorable(node.childNodes[offset], -1))
         force = true;
     for (;;) {
         if (offset > 0) {
-            if (node.nodeType != 1) {
+            if (!isElt(node))
                 break;
+            let before = node.childNodes[offset - 1];
+            if (isIgnorable(before, -1)) {
+                moveNode = node;
+                moveOffset = --offset;
+            }
+            else if (isText(before)) {
+                node = before;
+                offset = node.nodeValue.length;
             }
             else {
-                let before = node.childNodes[offset - 1];
-                if (isIgnorable(before, -1)) {
-                    moveNode = node;
-                    moveOffset = --offset;
-                }
-                else if (before.nodeType == 3) {
-                    node = before;
-                    offset = node.nodeValue.length;
-                }
-                else
-                    break;
+                break;
             }
         }
         else if (isBlockNode(node)) {
@@ -9981,7 +9906,7 @@ function skipIgnoredNodesBefore(view) {
             }
             else {
                 node = prev;
-                offset = nodeLen(node);
+                offset = nodeSize(node);
             }
         }
     }
@@ -9993,23 +9918,24 @@ function skipIgnoredNodesBefore(view) {
 // Make sure the cursor isn't directly before one or more ignored
 // nodes.
 function skipIgnoredNodesAfter(view) {
-    let sel = view.domSelectionRange();
+    let sel = view.domSel.readRange();
     let node = sel.focusNode, offset = sel.focusOffset;
     if (!node)
         return;
-    let len = nodeLen(node);
+    let len = nodeSize(node);
     let moveNode, moveOffset;
     for (;;) {
         if (offset < len) {
-            if (node.nodeType != 1)
+            if (!isElt(node))
                 break;
             let after = node.childNodes[offset];
             if (isIgnorable(after, 1)) {
                 moveNode = node;
                 moveOffset = ++offset;
             }
-            else
+            else {
                 break;
+            }
         }
         else if (isBlockNode(node)) {
             break;
@@ -10030,7 +9956,7 @@ function skipIgnoredNodesAfter(view) {
             else {
                 node = next;
                 offset = 0;
-                len = nodeLen(node);
+                len = nodeSize(node);
             }
         }
     }
@@ -10038,41 +9964,15 @@ function skipIgnoredNodesAfter(view) {
         setSelFocus(view, moveNode, moveOffset);
 }
 function isBlockNode(dom) {
-    let desc = dom.pmViewDesc;
-    return desc && desc.node && desc.node.isBlock;
-}
-function textNodeAfter(node, offset) {
-    while (node && offset == node.childNodes.length && !hasBlockDesc(node)) {
-        offset = domIndex(node) + 1;
-        node = node.parentNode;
+    for (let scan = dom; scan; scan = scan.parentNode) {
+        let desc = scan.pmViewDesc;
+        if (desc)
+            return desc.node ? desc.node.isBlock : false;
     }
-    while (node && offset < node.childNodes.length) {
-        let next = node.childNodes[offset];
-        if (next.nodeType == 3)
-            return next;
-        if (next.nodeType == 1 && next.contentEditable == "false")
-            break;
-        node = next;
-        offset = 0;
-    }
-}
-function textNodeBefore(node, offset) {
-    while (node && !offset && !hasBlockDesc(node)) {
-        offset = domIndex(node);
-        node = node.parentNode;
-    }
-    while (node && offset) {
-        let next = node.childNodes[offset - 1];
-        if (next.nodeType == 3)
-            return next;
-        if (next.nodeType == 1 && next.contentEditable == "false")
-            break;
-        node = next;
-        offset = node.childNodes.length;
-    }
+    return false;
 }
 function setSelFocus(view, node, offset) {
-    if (node.nodeType != 3) {
+    if (!isText(node)) {
         let before, after;
         if (after = textNodeAfter(node, offset)) {
             node = after;
@@ -10083,25 +9983,22 @@ function setSelFocus(view, node, offset) {
             offset = before.nodeValue.length;
         }
     }
-    let sel = view.domSelection();
+    let sel = view.domSelection(), range = view.domSel.readRange();
     if (!sel)
         return;
-    if (selectionCollapsed(sel)) {
-        let range = document.createRange();
-        range.setEnd(node, offset);
-        range.setStart(node, offset);
-        sel.removeAllRanges();
-        sel.addRange(range);
+    if (selectionCollapsed(range)) {
+        sel.collapse(node, offset);
     }
     else if (sel.extend) {
+        sel.collapse(range.anchorNode, range.anchorOffset);
         sel.extend(node, offset);
     }
-    view.domObserver.setCurSelection();
+    view.domSel.ignore();
     let { state } = view;
     // If no state update ends up happening, reset the selection.
     setTimeout(() => {
         if (view.state == state)
-            selectionToDOM(view);
+            view.domSel.sync();
     }, 50);
 }
 function findDirection(view, pos) {
@@ -10121,7 +10018,13 @@ function findDirection(view, pos) {
                 return after.left > coords.left ? "ltr" : "rtl";
         }
     }
-    let computed = getComputedStyle(view.dom).direction;
+    let block = view.dom;
+    for (let d = $pos.depth; d > 0; d--)
+        if ($pos.node(d).isBlock) {
+            block = view.nodeDOM($pos.before(d)) || block;
+            break;
+        }
+    let computed = getComputedStyle(block).direction;
     return computed == "rtl" ? "rtl" : "ltr";
 }
 // Check whether vertical selection motion would involve node
@@ -10169,9 +10072,7 @@ function stopNativeHorizontalDelete(view, dir) {
     return false;
 }
 function switchEditable(view, node, state) {
-    view.domObserver.stop();
-    node.contentEditable = state;
-    view.domObserver.start();
+    view.domObserver.stopped(() => node.contentEditable = state);
 }
 // Issue #867 / #1090 / https://bugs.chromium.org/p/chromium/issues/detail?id=903821
 // In which Safari (and at some point in the past, Chrome) does really
@@ -10181,9 +10082,9 @@ function switchEditable(view, node, state) {
 function safariDownArrowBug(view) {
     if (!safari || view.state.selection.$head.parentOffset > 0)
         return false;
-    let { focusNode, focusOffset } = view.domSelectionRange();
-    if (focusNode && focusNode.nodeType == 1 && focusOffset == 0 &&
-        focusNode.firstChild && focusNode.firstChild.contentEditable == "false") {
+    let { focusNode, focusOffset } = view.domSel.readRange();
+    if (focusNode && isElt(focusNode) && focusOffset == 0 &&
+        focusNode.firstChild && isElt(focusNode.firstChild) && focusNode.firstChild.contentEditable == "false") {
         let child = focusNode.firstChild;
         switchEditable(view, child, "true");
         setTimeout(() => switchEditable(view, child, "false"), 20);
@@ -10254,7 +10155,7 @@ function serializeForClipboard(view, slice) {
     let doc = detachedDoc(), wrap = doc.createElement("div");
     wrap.appendChild(serializer.serializeFragment(content, { document: doc }));
     let firstChild = wrap.firstChild, needsWrap, wrappers = 0;
-    while (firstChild && firstChild.nodeType == 1 && (needsWrap = wrapMap[firstChild.nodeName.toLowerCase()])) {
+    while (firstChild && isElt(firstChild) && (needsWrap = wrapMap[firstChild.nodeName.toLowerCase()])) {
         for (let i = needsWrap.length - 1; i >= 0; i--) {
             let wrapper = doc.createElement(needsWrap[i]);
             while (wrap.firstChild)
@@ -10264,7 +10165,7 @@ function serializeForClipboard(view, slice) {
         }
         firstChild = wrap.firstChild;
     }
-    if (firstChild && firstChild.nodeType == 1)
+    if (firstChild && isElt(firstChild))
         firstChild.setAttribute("data-pm-slice", `${openStart} ${openEnd}${wrappers ? ` -${wrappers}` : ""} ${JSON.stringify(context)}`);
     let text = view.someProp("clipboardTextSerializer", f => f(slice, view)) ||
         slice.content.textBetween(0, slice.content.size, "\n\n");
@@ -10310,7 +10211,7 @@ function parseFromClipboard(view, text, html, plainText, $context) {
     if (sliceData && sliceData[3])
         for (let i = +sliceData[3]; i > 0; i--) {
             let child = dom.firstChild;
-            while (child && child.nodeType != 1)
+            while (child && !isElt(child))
                 child = child.nextSibling;
             if (!child)
                 break;
@@ -10341,7 +10242,7 @@ function parseFromClipboard(view, text, html, plainText, $context) {
             slice = closeSlice(slice, openStart, openEnd);
         }
     }
-    view.someProp("transformPasted", f => { slice = f(slice, view, asText); });
+    view.someProp("transformPasted", f => { slice = f(slice, view, plainText); });
     return slice;
 }
 const inlineParents = /^(a|abbr|acronym|b|cite|code|del|em|i|ins|kbd|label|output|q|ruby|s|samp|span|strong|sub|sup|time|u|tt|var)$/i;
@@ -10465,8 +10366,9 @@ function readHTML(html) {
     if (metas)
         html = html.slice(metas[0].length);
     let doc = detachedDoc(), elt = doc.body;
-    let firstTag = /<([a-z][^>\s]+)/i.exec(html), wrap;
-    if (wrap = firstTag && wrapMap[firstTag[1].toLowerCase()])
+    let match = /<([a-z][^>\s]+)/i.exec(html), firstTag = match && match[1].toLowerCase();
+    let wrap = firstTag && Object.prototype.hasOwnProperty.call(wrapMap, firstTag) && wrapMap[firstTag];
+    if (wrap)
         html = wrap.map(n => "<" + n + ">").join("") + html + wrap.map(n => "</" + n + ">").reverse().join("");
     elt.innerHTML = maybeWrapTrusted(html);
     if (wrap)
@@ -10512,46 +10414,504 @@ function addContext(slice, context) {
     let { content, openStart, openEnd } = slice;
     for (let i = array.length - 2; i >= 0; i -= 2) {
         let type = schema.nodes[array[i]];
-        if (!type || type.hasRequiredAttrs())
+        if (!type || type.hasRequiredAttrs() || !type.createAndFill(null, content))
             break;
         try {
-            type.checkAttrs(array[i + 1]);
+            content = Fragment.from(type.create(array[i + 1], content));
         }
         catch (e) {
             break;
         }
-        content = Fragment.from(type.create(array[i + 1], content));
         openStart++;
         openEnd++;
     }
     return new Slice(content, openStart, openEnd);
 }
 
+class StoredDOMSel {
+    constructor(anchorNode, anchorOffset, focusNode, focusOffset) {
+        this.anchorNode = anchorNode;
+        this.anchorOffset = anchorOffset;
+        this.focusNode = focusNode;
+        this.focusOffset = focusOffset;
+    }
+    static from(range) {
+        if (range instanceof StoredDOMSel)
+            return range;
+        return new StoredDOMSel(range.anchorNode, range.anchorOffset, range.focusNode, range.focusOffset);
+    }
+    eq(sel) {
+        return sel.anchorNode == this.anchorNode && sel.anchorOffset == this.anchorOffset &&
+            sel.focusNode == this.focusNode && sel.focusOffset == this.focusOffset;
+    }
+}
+StoredDOMSel.null = new StoredDOMSel(null, 0, null, 0);
+// Tracks the relation between the DOM selection and the editor state
+// selection. Caches the current selection range for cheap access.
+//
+// Will read the DOM selection state on selectionchange events and
+// when explicitly synced. Not guaranteed to hold the _current_ DOM
+// selection unless you are on a code path where you know it was
+// synced. So for one-off event handlers, it's safer to use
+// `domSel.readRange()` (fetches the range from the DOM), whereas in
+// things like the DOM flush logic, `domSel.range` is safe and cheap
+// to use.
+class DOMSelState {
+    constructor(view) {
+        this.view = view;
+        // The last read selection range. Updated by `read`, `sync`,
+        // `ignore`, and `clear`. Only means anything when `active` is true.
+        this.range = StoredDOMSel.null;
+        // Indicates whether the editor has focus and selection
+        this.active = false;
+        // True when we are active and the current range has been synced
+        // with the state selection
+        this.synced = false;
+        this.suppress = false;
+        this.currentDocument = null;
+        this.onSelectionChange = this.onSelectionChange.bind(this);
+    }
+    ensureListener() {
+        let doc = this.view.dom.ownerDocument;
+        if (doc != this.currentDocument) {
+            if (this.currentDocument)
+                this.currentDocument.removeEventListener("selectionchange", this.onSelectionChange);
+            this.currentDocument = doc;
+            doc.addEventListener("selectionchange", this.onSelectionChange);
+        }
+    }
+    destroy() {
+        if (this.currentDocument) {
+            this.currentDocument.removeEventListener("selectionchange", this.onSelectionChange);
+            this.currentDocument = null;
+        }
+        this.active = false;
+        this.range = StoredDOMSel.null;
+    }
+    suppressChanges() {
+        this.suppress = true;
+        setTimeout(() => this.suppress = false, 50);
+    }
+    onSelectionChange() {
+        if (this.suppress && this.view.hasFocus())
+            return this.sync();
+        if (this.read())
+            this.view.domObserver.flush(false);
+    }
+    // Reads the active range from the DOM, if any.
+    readRange() {
+        let { view } = this;
+        let sel = view.dom.isConnected !== false && view.domSelection();
+        if (!sel)
+            return StoredDOMSel.null;
+        if (safari && view.root.nodeType === 11 && deepActiveElement(view.dom.ownerDocument) == view.dom)
+            return StoredDOMSel.from(safariShadowSelectionRange(view, sel) || sel);
+        return StoredDOMSel.from(sel);
+    }
+    read() {
+        this.ensureListener();
+        let sel = hasFocusAndSelection(this.view);
+        if (!sel) {
+            this.active = false;
+            this.range = StoredDOMSel.null;
+            return false;
+        }
+        if (this.range.eq(sel) && this.active && this.synced)
+            return false;
+        this.active = true;
+        this.range = sel;
+        this.synced = false;
+        return true;
+    }
+    // Sync the DOM selection to the state selection
+    sync(force = false) {
+        let { view } = this;
+        if (!view.docView)
+            return;
+        this.ensureListener();
+        view.domObserver.stopped(() => {
+            syncNodeSelection(view, view.state.selection);
+            let sel = view.state.selection;
+            if (view.input.mouseSelecting || editorOwnsSelection(view)) {
+                let { desc, start } = innerViewDesc(view.docView, sel.from, sel.to, 0);
+                if (view.cursorWrapper) {
+                    selectCursorWrapper(view);
+                }
+                else if (desc instanceof CustomNodeViewDesc && desc.spec.setSelection) {
+                    desc.spec.setSelection(sel.anchor - start, sel.head - start, view.root);
+                }
+                else {
+                    selectionToDOM(view, force, desc, start);
+                }
+                this.synced = this.active = true;
+            }
+            if (sel.visible == view.dom.classList.contains("ProseMirror-hideselection")) {
+                if (sel.visible) {
+                    view.dom.classList.remove("ProseMirror-hideselection");
+                }
+                else {
+                    view.dom.classList.add("ProseMirror-hideselection");
+                    removeClassOnSelectionChange(view);
+                }
+            }
+            this.range = this.readRange();
+        });
+    }
+    ignore(sel = this.readRange()) {
+        this.range = StoredDOMSel.from(sel);
+        this.synced = true;
+    }
+    // Called when the editor is blurred
+    deactivate() {
+        this.range = StoredDOMSel.null;
+        this.active = this.synced = false;
+    }
+}
+function composedRange(view, sel) {
+    if (!sel.getComposedRanges)
+        return null;
+    let ranges = sel.getComposedRanges(safari_version < 19 ? view.root : { shadowRoots: [view.root] });
+    return ranges.length ? ranges[0] : null;
+}
+// Used to work around the fact that is is rather hard to get the
+// selection in a shadow root in Safari.
+function safariShadowSelectionRange(view, selection) {
+    let range = composedRange(view, selection);
+    if (range)
+        return rangeToSelectionRange(view, range);
+    let found;
+    function read(event) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        found = event.getTargetRanges()[0];
+    }
+    // Because Safari (at least in 2018-2022) doesn't provide regular
+    // access to the selection inside a shadowRoot, we have to perform a
+    // ridiculous hack to get at it—using `execCommand` to trigger a
+    // `beforeInput` event so that we can read the target range from the
+    // event.
+    view.dom.addEventListener("beforeinput", read, true);
+    document.execCommand("indent");
+    view.dom.removeEventListener("beforeinput", read, true);
+    return found ? rangeToSelectionRange(view, found) : null;
+}
+function rangeToSelectionRange(view, range) {
+    let anchorNode = range.startContainer, anchorOffset = range.startOffset;
+    let focusNode = range.endContainer, focusOffset = range.endOffset;
+    let currentAnchor = view.domAtPos(view.state.selection.anchor);
+    // Since such a range doesn't distinguish between anchor and head,
+    // use a heuristic that flips it around if its end matches the
+    // current anchor.
+    if (isEquivalentPosition(currentAnchor.node, currentAnchor.offset, focusNode, focusOffset))
+        [anchorNode, anchorOffset, focusNode, focusOffset] = [focusNode, focusOffset, anchorNode, anchorOffset];
+    return new StoredDOMSel(anchorNode, anchorOffset, focusNode, focusOffset);
+}
+function selectionFromDOM(view, domSel, origin = null) {
+    let doc = view.state.doc;
+    if (!domSel.focusNode)
+        return null;
+    let nearestDesc = view.docView.nearestDesc(domSel.focusNode), inWidget = nearestDesc && nearestDesc.size == 0;
+    let head = view.docView.posFromDOM(domSel.focusNode, domSel.focusOffset, 1);
+    if (head < 0)
+        return null;
+    let $head = doc.resolve(head), anchor, selection;
+    if (selectionCollapsed(domSel)) {
+        anchor = head;
+        while (nearestDesc && !nearestDesc.node)
+            nearestDesc = nearestDesc.parent;
+        if (nearestDesc && nearestDesc.node.isAtom && NodeSelection.isSelectable(nearestDesc.node) &&
+            nearestDesc.parent &&
+            !(nearestDesc.node.isInline && isOnEdge(domSel.focusNode, domSel.focusOffset, nearestDesc.dom))) {
+            let pos = nearestDesc.posBefore;
+            selection = new NodeSelection(head == pos ? $head : doc.resolve(pos));
+        }
+        else if (gecko && origin == "key" && head > view.state.selection.to &&
+            isElt(domSel.focusNode) && domSel.focusOffset == domSel.focusNode.childNodes.length &&
+            nearestDesc && nearestDesc.posAtStart > view.state.selection.to) {
+            // Firefox will jump across scrollable wrapper nodes on keyboard
+            // cursor motion (#1594). This tries to detect this situation
+            // and work around it.
+            for (let scan = domSel.focusNode;; scan = scan.parentNode) {
+                if (getComputedStyle(scan).overflow != "visible") {
+                    selection = Selection.findFrom(doc.resolve(nearestDesc.posAtStart), 1);
+                    break;
+                }
+                if (scan == nearestDesc.dom || scan.nextSibling || !scan.parentNode || !isElt(scan.parentNode))
+                    break;
+            }
+        }
+    }
+    else {
+        if (domSel instanceof view.dom.ownerDocument.defaultView.Selection && domSel.rangeCount > 1) {
+            let min = head, max = head;
+            for (let i = 0; i < domSel.rangeCount; i++) {
+                let range = domSel.getRangeAt(i);
+                min = Math.min(min, view.docView.posFromDOM(range.startContainer, range.startOffset, 1));
+                max = Math.max(max, view.docView.posFromDOM(range.endContainer, range.endOffset, -1));
+            }
+            if (min < 0)
+                return null;
+            [anchor, head] = max == view.state.selection.anchor ? [max, min] : [min, max];
+            $head = doc.resolve(head);
+        }
+        else {
+            anchor = view.docView.posFromDOM(domSel.anchorNode, domSel.anchorOffset, 1);
+        }
+        if (anchor < 0)
+            return null;
+    }
+    let $anchor = doc.resolve(anchor);
+    if (!selection) {
+        let bias = origin == "pointer" || (view.state.selection.head < $head.pos && !inWidget) ? 1 : -1;
+        selection = selectionBetween(view, $anchor, $head, bias);
+    }
+    return selection;
+}
+function editorOwnsSelection(view) {
+    return view.editable ? view.hasFocus() :
+        hasSelection(view, view.domSel.readRange()) && (!document.activeElement || document.activeElement.contains(view.dom));
+}
+function selectionToDOM(view, force, desc, start) {
+    let sel = view.state.selection;
+    let { anchor, head } = sel, resetEditableFrom, resetEditableTo;
+    if (brokenSelectBetweenUneditable && !(sel instanceof TextSelection)) {
+        if (!sel.$from.parent.inlineContent)
+            resetEditableFrom = temporarilyEditableNear(view, sel.from);
+        if (!sel.empty && !sel.$from.parent.inlineContent)
+            resetEditableTo = temporarilyEditableNear(view, sel.to);
+    }
+    let anchorDOM = desc.domFromPos(anchor - start, anchor > start ? -1 : 1);
+    let headDOM = head == anchor ? anchorDOM : desc.domFromPos(head - start, head > start ? -1 : 1);
+    setSelection(anchor, head, anchorDOM, headDOM, view, force);
+    if (brokenSelectBetweenUneditable) {
+        if (resetEditableFrom)
+            resetEditable(resetEditableFrom);
+        if (resetEditableTo)
+            resetEditable(resetEditableTo);
+    }
+}
+// See if the selection falls within a custom node view that overrides it
+function innerViewDesc(desc, from, to, start = 0) {
+    for (let i = 0, off = start; i < desc.children.length; i++) {
+        let child = desc.children[i], end = off + child.size;
+        if (from > off && to < end)
+            return innerViewDesc(child, from, to, off + child.border);
+        off = end;
+    }
+    return { desc, start };
+}
+function setSelection(anchor, head, anchorDOM, headDOM, view, force) {
+    let brKludge = false;
+    // On Firefox, using Selection.collapse to put the cursor after a
+    // BR node for some reason doesn't always work (#1073). On Safari,
+    // the cursor sometimes inexplicable visually lags behind its
+    // reported position in such situations (#1092).
+    if ((gecko || safari) && anchor == head) {
+        let { node, offset } = anchorDOM;
+        if (isText(node)) {
+            brKludge = !!(offset && node.nodeValue[offset - 1] == "\n");
+            // Issue #1128
+            if (brKludge && offset == node.nodeValue.length) {
+                for (let scan = node, after; scan; scan = scan.parentNode) {
+                    if (after = scan.nextSibling) {
+                        if (after.nodeName == "BR")
+                            anchorDOM = headDOM = { node: after.parentNode, offset: domIndex(after) + 1 };
+                        break;
+                    }
+                    let desc = scan.pmViewDesc;
+                    if (desc && desc.node && desc.node.isBlock)
+                        break;
+                }
+            }
+        }
+        else {
+            let prev = node.childNodes[offset - 1];
+            brKludge = prev && (prev.nodeName == "BR" || prev.contentEditable == "false");
+        }
+    }
+    let selRange = view.domSel.readRange();
+    // Firefox can act strangely when the selection is in front of an
+    // uneditable node. See #1163 and https://bugzilla.mozilla.org/show_bug.cgi?id=1709536
+    if (gecko && selRange.focusNode && selRange.focusNode != headDOM.node && isElt(selRange.focusNode)) {
+        let after = selRange.focusNode.childNodes[selRange.focusOffset];
+        if (after && after.contentEditable == "false")
+            force = true;
+    }
+    if (!(force || brKludge && safari) &&
+        isEquivalentPosition(anchorDOM.node, anchorDOM.offset, selRange.anchorNode, selRange.anchorOffset) &&
+        isEquivalentPosition(headDOM.node, headDOM.offset, selRange.focusNode, selRange.focusOffset)) {
+        return;
+    }
+    let domSel = view.domSelection(), mouse = view.input.mouseSelecting;
+    if (mouse && mouse.affinity && anchor == head && mouse.pos == anchor) {
+        let { affinity } = mouse;
+        // Kludge to set DOM selection affinity on line boundaries: put the
+        // selection to the side of the target position, and then move it
+        // back with Selection.modify and see if it lands in the right spot.
+        let { node, offset } = headDOM, targetNode, targetOffset = 0;
+        if (isText(node) && (affinity > 0 ? offset < nodeSize(node) : offset > 0)) {
+            targetNode = node;
+            targetOffset = offset + affinity;
+        }
+        else {
+            targetNode = (affinity > 0 ? textNodeAfter : textNodeBefore)(node, offset);
+            if (targetNode)
+                targetOffset = affinity > 0 ? 1 : targetNode.nodeValue.length - 1;
+        }
+        if (targetNode) {
+            domSel.collapse(targetNode, targetOffset);
+            domSel.modify("move", affinity > 0 ? "backward" : "forward", "lineboundary");
+            let { focusNode, focusOffset } = domSel;
+            if (safari && view.root.nodeType == 11) {
+                let range = composedRange(view, domSel);
+                if (range) {
+                    focusNode = range.startContainer;
+                    focusOffset = range.startOffset;
+                }
+            }
+            if (isEquivalentPosition(node, offset, focusNode, focusOffset))
+                return;
+        }
+    }
+    writeSelection(domSel, {
+        focusNode: headDOM.node, focusOffset: headDOM.offset,
+        anchorNode: anchorDOM.node, anchorOffset: anchorDOM.offset
+    });
+}
+// Kludge to work around Webkit not allowing a selection to start/end
+// between non-editable block nodes. We briefly make something
+// editable, set the selection, then set it uneditable again.
+const brokenSelectBetweenUneditable = safari || chrome && chrome_version < 63;
+function temporarilyEditableNear(view, pos) {
+    let { node, offset } = view.docView.domFromPos(pos, 0);
+    let after = offset < node.childNodes.length ? node.childNodes[offset] : null;
+    let before = offset ? node.childNodes[offset - 1] : null;
+    if (safari && after && after.contentEditable == "false")
+        return setEditable(after);
+    if ((!after || after.contentEditable == "false") &&
+        (!before || before.contentEditable == "false")) {
+        if (after)
+            return setEditable(after);
+        else if (before)
+            return setEditable(before);
+    }
+}
+function setEditable(element) {
+    element.contentEditable = "true";
+    if (safari && element.draggable) {
+        element.draggable = false;
+        element.wasDraggable = true;
+    }
+    return element;
+}
+function resetEditable(element) {
+    element.contentEditable = "false";
+    if (element.wasDraggable) {
+        element.draggable = true;
+        element.wasDraggable = null;
+    }
+}
+function removeClassOnSelectionChange(view) {
+    let doc = view.dom.ownerDocument;
+    doc.removeEventListener("selectionchange", view.input.hideSelectionGuard);
+    let domSel = view.domSel.readRange();
+    let node = domSel.anchorNode, offset = domSel.anchorOffset;
+    doc.addEventListener("selectionchange", view.input.hideSelectionGuard = () => {
+        if (domSel.anchorNode != node || domSel.anchorOffset != offset) {
+            doc.removeEventListener("selectionchange", view.input.hideSelectionGuard);
+            setTimeout(() => {
+                if (!editorOwnsSelection(view) || view.state.selection.visible)
+                    view.dom.classList.remove("ProseMirror-hideselection");
+            }, 20);
+        }
+    });
+}
+function selectCursorWrapper(view) {
+    let domSel = view.domSelection();
+    if (!domSel)
+        return;
+    let node = view.cursorWrapper.dom, img = node.nodeName == "IMG";
+    if (img)
+        domSel.collapse(node.parentNode, domIndex(node) + 1);
+    else
+        domSel.collapse(node, 0);
+}
+function syncNodeSelection(view, sel) {
+    if (sel instanceof NodeSelection) {
+        let desc = view.docView.descAt(sel.from);
+        if (desc != view.lastSelectedViewDesc) {
+            clearNodeSelection(view);
+            if (desc)
+                desc.selectNode();
+            view.lastSelectedViewDesc = desc;
+        }
+    }
+    else {
+        clearNodeSelection(view);
+    }
+}
+// Clear all DOM statefulness of the last node selection.
+function clearNodeSelection(view) {
+    if (view.lastSelectedViewDesc) {
+        if (view.lastSelectedViewDesc.parent)
+            view.lastSelectedViewDesc.deselectNode();
+        view.lastSelectedViewDesc = undefined;
+    }
+}
+function selectionBetween(view, $anchor, $head, bias) {
+    let sel = view.someProp("createSelectionBetween", f => f(view, $anchor, $head))
+        || TextSelection.between($anchor, $head, bias);
+    view.someProp("adjustSelectionFromDOM", f => { sel = f(view, sel); });
+    return sel;
+}
+function hasFocusAndSelection(view) {
+    if (view.editable && !view.hasFocus())
+        return null;
+    let sel = view.domSel.readRange();
+    return sel && hasSelection(view, sel) ? sel : null;
+}
+function hasSelection(view, sel) {
+    if (!sel.anchorNode)
+        return false;
+    try {
+        // Firefox will raise 'permission denied' errors when accessing
+        // properties of `sel.anchorNode` when it's in a generated CSS
+        // element.
+        return contains(view.dom, sel.anchorNode) && (view.editable || contains(view.dom, sel.focusNode));
+    }
+    catch (_) {
+        return false;
+    }
+}
+
 // A collection of DOM events that occur within the editor, and callback functions
 // to invoke when the event fires.
 const handlers = {};
 const editHandlers = {};
-const passiveHandlers = { touchstart: true, touchmove: true };
+const passiveHandlers = { touchstart: true, touchmove: true, touchend: true, touchcancel: true };
 class InputState {
     constructor() {
         this.shiftKey = false;
         this.mouseDown = null;
         this.lastKeyCode = null;
         this.lastKeyCodeTime = 0;
-        this.lastClick = { time: 0, x: 0, y: 0, type: "", button: 0 };
+        this.lastKeyDispatched = false;
         this.lastSelectionOrigin = null;
         this.lastSelectionTime = 0;
         this.lastIOSEnter = 0;
         this.lastIOSEnterFallbackTimeout = -1;
         this.lastFocus = 0;
         this.lastTouch = 0;
+        this.activeTouch = null;
         this.lastChromeDelete = 0;
         this.composing = false;
         this.compositionNode = null;
         this.composingTimeout = -1;
         this.compositionNodes = [];
-        this.compositionEndedAt = -2e8;
+        this.compositionEndedAt = 0;
         this.compositionID = 1;
+        // Set during a selection change originated by mouse handling
+        this.mouseSelecting = null;
         this.badSafariComposition = false;
         // Set to a composition ID when there are pending changes at compositionend
         this.compositionPendingChanges = 0;
@@ -10564,8 +10924,20 @@ function initInput(view) {
     for (let event in handlers) {
         let handler = handlers[event];
         view.dom.addEventListener(event, view.input.eventHandlers[event] = (event) => {
-            if (eventBelongsToView(view, event) && !runCustomHandler(view, event) &&
-                (view.editable || !(event.type in editHandlers)))
+            if (!eventBelongsToView(view, event))
+                return;
+            let { type } = event;
+            // Ignore Enter right after composition on Safari, which fires
+            // compositionend and keyboard events in the wrong order when an
+            // IME (like Japanese) confirms the input with Enter.
+            if (safari && (type == "keydown" || type == "keypress") &&
+                event.key == "Enter" && view.input.compositionEndedAt > Date.now() - 200)
+                return;
+            if (view.input.composing &&
+                (event.type == "keydown" || event.type == "beforeinput") &&
+                event.isComposing === false)
+                leaveComposition(view, true);
+            if (!runCustomHandler(view, event) && (view.editable || !(event.type in editHandlers)))
                 handler(view, event);
         }, passiveHandlers[event] ? { passive: true } : undefined);
     }
@@ -10618,20 +10990,26 @@ function dispatchEvent(view, event) {
         (view.editable || !(event.type in editHandlers)))
         handlers[event.type](view, event);
 }
+function dispatchKey(view, event) {
+    let { input } = view;
+    if (input.lastKeyDispatched || view.composing)
+        return false;
+    input.lastKeyDispatched = true;
+    if (typeof event == "string")
+        event = keyEvent(event == "Backspace" ? 8 : 13, event);
+    return view.someProp("handleKeyDown", f => f(view, event));
+}
 editHandlers.keydown = (view, _event) => {
     let event = _event;
     view.input.shiftKey = event.keyCode == 16 || event.shiftKey;
-    if (inOrNearComposition(view))
-        return;
     view.input.lastKeyCode = event.keyCode;
     view.input.lastKeyCodeTime = Date.now();
+    view.input.lastKeyDispatched = false;
     // Suppress enter key events on Chrome Android, because those tend
     // to be part of a confused sequence of composition events fired,
     // and handling them eagerly tends to corrupt the input.
     if (android && chrome && event.keyCode == 13)
         return;
-    if (event.keyCode != 229)
-        view.domObserver.forceFlush();
     // On iOS, if we preventDefault enter key presses, the virtual
     // keyboard gets confused. So the hack here is to set a flag that
     // makes the DOM change code recognize that what just happens should
@@ -10641,17 +11019,18 @@ editHandlers.keydown = (view, _event) => {
         view.input.lastIOSEnter = now;
         view.input.lastIOSEnterFallbackTimeout = setTimeout(() => {
             if (view.input.lastIOSEnter == now) {
-                view.someProp("handleKeyDown", f => f(view, keyEvent(13, "Enter")));
+                dispatchKey(view, "Enter");
                 view.input.lastIOSEnter = 0;
             }
         }, 200);
+        return;
     }
-    else if (view.someProp("handleKeyDown", f => f(view, event)) || captureKeyDown(view, event)) {
+    if (event.keyCode != 229)
+        view.domObserver.forceFlush(true);
+    if (dispatchKey(view, event) || captureKeyDown(view, event))
         event.preventDefault();
-    }
-    else {
+    else
         setSelectionOrigin(view, "key");
-    }
 };
 editHandlers.keyup = (view, event) => {
     if (event.keyCode == 16)
@@ -10659,8 +11038,7 @@ editHandlers.keyup = (view, event) => {
 };
 editHandlers.keypress = (view, _event) => {
     let event = _event;
-    if (inOrNearComposition(view) || !event.charCode ||
-        event.ctrlKey && !event.altKey || mac$3 && event.metaKey)
+    if (!event.charCode || event.ctrlKey && !event.altKey || mac$3 && event.metaKey)
         return;
     if (view.someProp("handleKeyPress", f => f(view, event))) {
         event.preventDefault();
@@ -10676,9 +11054,11 @@ editHandlers.keypress = (view, _event) => {
     }
 };
 function eventCoords(event) { return { left: event.clientX, top: event.clientY }; }
-function isNear(event, click) {
-    let dx = click.x - event.clientX, dy = click.y - event.clientY;
-    return dx * dx + dy * dy < 100;
+function touchCoords(event) {
+    if (event.touches.length != 1)
+        return null;
+    let touch = event.touches[0];
+    return { left: touch.clientX, top: touch.clientY };
 }
 function runHandlerOnContext(view, propName, pos, inside, event) {
     if (inside == -1)
@@ -10747,22 +11127,9 @@ function handleDoubleClick(view, pos, inside, event) {
 }
 function handleTripleClick(view, pos, inside, event) {
     return runHandlerOnContext(view, "handleTripleClickOn", pos, inside, event) ||
-        view.someProp("handleTripleClick", f => f(view, pos, event)) ||
-        defaultTripleClick(view, inside, event);
+        view.someProp("handleTripleClick", f => f(view, pos, event));
 }
-function defaultTripleClick(view, inside, event) {
-    if (event.button != 0)
-        return false;
-    let selection = selectionForTripleClick(view, inside, true), doc = view.state.doc;
-    if (!selection)
-        return false;
-    updateSelection(view, selection);
-    if (selection instanceof TextSelection && doc.eq(view.state.doc))
-        view.input.mouseDown = new TripleClickDrag(view, selection);
-    return true;
-}
-function selectionForTripleClick(view, inside, selectNodes) {
-    let doc = view.state.doc;
+function selectionForTripleClick(doc, inside, selectNodes) {
     if (inside == -1)
         return doc.inlineContent ? TextSelection.create(doc, 0, doc.content.size) : null;
     let $pos = doc.resolve(inside);
@@ -10776,231 +11143,371 @@ function selectionForTripleClick(view, inside, selectNodes) {
     }
     return null;
 }
-function forceDOMFlush(view) {
-    return endComposition(view);
+let wordRE = /[\w_\u00a1-\uffff]+/g;
+try {
+    wordRE = new RegExp("[\\p{L}\\p{N}_]+", "gu");
+}
+catch (_a) { }
+function getWordAt(doc, pos) {
+    let $pos = doc.resolve(pos), parent = $pos.node();
+    if (!parent.inlineContent)
+        return null;
+    let context = "", from = pos, to = pos;
+    for (let i = $pos.indexAfter(), sawNonWS = false; i > 0; i--) {
+        let prev = parent.child(i - 1);
+        if (!prev.text)
+            break;
+        let end = from == pos ? pos - $pos.posAtIndex(i - 1) : prev.text.length, start = end;
+        for (; start > 0; start--) {
+            if (/\S/.test(prev.text[start - 1]))
+                sawNonWS = true;
+            else if (sawNonWS)
+                break;
+        }
+        context = prev.text.slice(start, end) + context;
+        from -= end - start;
+        if (start || from < pos - 50)
+            break;
+    }
+    for (let i = $pos.index(), sawNonWS = false; i < parent.childCount; i++) {
+        let next = parent.child(i);
+        if (!next.text)
+            break;
+        let start = to == pos ? pos - $pos.posAtIndex(i) : 0, end = start;
+        for (; end < next.text.length; end++) {
+            if (/\S/.test(next.text[end]))
+                sawNonWS = true;
+            else if (sawNonWS)
+                break;
+        }
+        context += next.text.slice(start, end);
+        to += end - start;
+        if (end < next.text.length || to > pos + 50)
+            break;
+    }
+    let lastBefore = from, firstAfter = to;
+    if (Intl.Segmenter) {
+        for (let segment of new Intl.Segmenter(undefined, { granularity: "word" }).segment(context)) {
+            if (segment.isWordLike) {
+                let start = segment.index + from, end = start + segment.segment.length;
+                if (end < pos)
+                    lastBefore = end;
+                else if (start > pos) {
+                    firstAfter = start;
+                    break;
+                }
+                else
+                    return TextSelection.create(doc, start, end);
+            }
+        }
+    }
+    else {
+        wordRE.lastIndex = 0;
+        for (let m; m = wordRE.exec(context);) {
+            let start = m.index + from, end = start + m[0].length;
+            if (end < pos)
+                lastBefore = end;
+            else if (start > pos) {
+                firstAfter = start;
+                break;
+            }
+            else
+                return TextSelection.create(doc, start, end);
+        }
+    }
+    let before = context.slice(lastBefore - from, pos - from), after = context.slice(pos - from, firstAfter - from);
+    let nonSpaceBefore = /\S*$/.exec(before)[0].length, nonSpaceAfter = /^\S*/.exec(after)[0].length;
+    if (nonSpaceBefore || nonSpaceAfter)
+        return TextSelection.create(doc, pos - nonSpaceBefore, pos + nonSpaceAfter);
+    let spaceBefore = /\s*$/.exec(before)[0].length, spaceAfter = /^\s*/.exec(after)[0].length;
+    return TextSelection.create(doc, pos - spaceBefore, pos + spaceAfter);
 }
 const selectNodeModifier = mac$3 ? "metaKey" : "ctrlKey";
+function clickType(event) {
+    let clickCount = typeof event.detail == "number" ? event.detail : 1;
+    return clickCount >= 3 ? "tripleClick" : event.detail == 2 ? "doubleClick" : "singleClick";
+}
 handlers.mousedown = (view, _event) => {
-    let event = _event;
+    let event = _event, now = Date.now(), coords = eventCoords(event);
     view.input.shiftKey = event.shiftKey;
-    let flushed = forceDOMFlush(view);
-    let now = Date.now(), type = "singleClick";
-    if (now - view.input.lastClick.time < 500 && isNear(event, view.input.lastClick) && !event[selectNodeModifier] &&
-        view.input.lastClick.button == event.button) {
-        if (view.input.lastClick.type == "singleClick")
-            type = "doubleClick";
-        else if (view.input.lastClick.type == "doubleClick")
-            type = "tripleClick";
+    endComposition(view);
+    if (view.input.lastTouch > now - 300) { // Triggered by a touch
+        let active = view.input.activeTouch;
+        view.input.activeTouch = null;
+        // If this looks like a tap, run single click handling
+        if (active && active.start > now - 400 &&
+            Math.max(Math.abs(active.left - coords.left), Math.abs(active.top - coords.top)) < 10) {
+            let pos = view.posAtCoords(coords);
+            if (pos != null && handleSingleClick(view, pos.pos, pos.inside, event, false))
+                event.preventDefault();
+        }
+        return;
     }
-    view.input.lastClick = { time: now, x: event.clientX, y: event.clientY, type, button: event.button };
     if (view.input.mouseDown)
         view.input.mouseDown.done();
-    let pos = view.posAtCoords(eventCoords(event));
+    let type = clickType(event);
+    let pos = view.posAtCoords(coords);
     if (!pos)
         return;
-    if (type == "singleClick") {
-        view.input.mouseDown = new LeftMouseDown(view, pos, event, !!flushed);
-    }
-    else if ((type == "doubleClick" ? handleDoubleClick : handleTripleClick)(view, pos.pos, pos.inside, event)) {
-        event.preventDefault();
+    if (event.button == 0 && view.editable) {
+        if (!view.hasFocus()) {
+            focusPreventScroll(view.dom);
+            let active = view.root.activeElement;
+            if (active && !active.contains(view.dom))
+                active.blur();
+        }
+        let mouseDown = view.input.mouseDown = new MouseDown(view, pos, event, type);
+        if (!mouseDown.mightDrag)
+            event.preventDefault();
     }
     else {
         setSelectionOrigin(view, "pointer");
     }
 };
+handlers.click = (view, _event) => {
+    if (!view.editable) {
+        let event = _event;
+        let type = clickType(event), pos = view.posAtCoords(eventCoords(event));
+        if (pos) {
+            let handler = type == "singleClick" ? handleSingleClick : type == "doubleClick" ? handleDoubleClick : handleTripleClick;
+            if (handler(view, pos.pos, pos.inside, event, false))
+                event.preventDefault();
+        }
+    }
+};
 class MouseDown {
-    constructor(view) {
+    constructor(view, startPos, event, type // single/double/tripleClick
+    ) {
+        var _a;
         this.view = view;
-        this.mightDrag = null;
+        this.startPos = startPos;
+        this.event = event;
+        this.type = type;
+        this.didMove = false;
+        this.lastPos = -1;
+        // Anchor for the selection. With shift held, this will be the
+        // original start selection. Otherwise, it'll be the selection
+        // created for the initial position.
+        this.anchorRange = null;
+        this.startDoc = view.state.doc;
+        this.selectNode = !!event[selectNodeModifier];
+        this.extend = event.shiftKey;
+        this.anchorDoc = this.startDoc;
+        let startBase = docBase(view);
+        if (this.extend) {
+            let sel = view.state.selection;
+            this.anchorRange = sel instanceof NodeSelection ? { from: sel.from, to: sel.to } : { from: sel.anchor, to: sel.anchor };
+            let rect = sel instanceof NodeSelection ? view.nodeDOM(sel.from).getBoundingClientRect()
+                : view.coordsAtPos(sel.anchor);
+            this.anchorOffset = { x: (rect.left + rect.right) / 2 - startBase.x,
+                y: (rect.top + rect.bottom) / 2 - startBase.y };
+        }
+        else {
+            this.anchorOffset = { x: event.clientX - startBase.x, y: event.clientY - startBase.y };
+        }
+        if (type == "singleClick") {
+            let { selection } = view.state;
+            let targetNode, targetPos, targetSelected = false;
+            if (selection instanceof NodeSelection && selection.from <= startPos.pos && selection.to >= startPos.pos) {
+                targetPos = selection.from;
+                targetNode = selection.node;
+                targetSelected = true;
+            }
+            else if (startPos.inside > -1) {
+                targetNode = view.state.doc.nodeAt(startPos.inside);
+                targetPos = startPos.inside;
+            }
+            else {
+                let $pos = view.state.doc.resolve(startPos.pos);
+                targetNode = $pos.parent;
+                targetPos = $pos.depth ? $pos.before() : -1;
+            }
+            if (targetSelected || targetPos > -1 && targetNode.type.spec.draggable && targetNode.type.spec.selectable !== false) {
+                let elt = (_a = view.docView.descAt(targetPos)) === null || _a === void 0 ? void 0 : _a.nodeDOM;
+                this.mightDrag = {
+                    node: targetNode,
+                    elt,
+                    pos: targetPos,
+                    addAttr: false
+                };
+                if (elt && !elt.draggable) {
+                    this.mightDrag.addAttr = true;
+                    view.domObserver.stopped(() => elt.draggable = true);
+                }
+            }
+            else {
+                this.mightDrag = isInSelection(view, event);
+            }
+        }
+        else {
+            this.mightDrag = false;
+        }
         view.root.addEventListener("mouseup", this.up = this.up.bind(this));
         view.root.addEventListener("mousemove", this.move = this.move.bind(this));
-    }
-    up(event) {
-        this.done();
-    }
-    move(event) {
-        if (event.buttons == 0)
-            this.done();
+        if (!this.mightDrag)
+            this.select(this.startPos);
     }
     done() {
         this.view.root.removeEventListener("mouseup", this.up);
         this.view.root.removeEventListener("mousemove", this.move);
         if (this.view.input.mouseDown == this)
             this.view.input.mouseDown = null;
+        if (typeof this.mightDrag == "object" && this.mightDrag.addAttr) {
+            this.view.domObserver.stopped(() => this.mightDrag.elt.removeAttribute("draggable"));
+        }
     }
-    delaySelUpdate() { return false; }
-}
-class LeftMouseDown extends MouseDown {
-    constructor(view, pos, event, flushed) {
-        super(view);
-        this.pos = pos;
-        this.event = event;
-        this.flushed = flushed;
-        this.delayedSelectionSync = false;
-        this.startDoc = view.state.doc;
-        this.selectNode = !!event[selectNodeModifier];
-        this.allowDefault = event.shiftKey;
-        let targetNode, targetPos;
-        if (pos.inside > -1) {
-            targetNode = view.state.doc.nodeAt(pos.inside);
-            targetPos = pos.inside;
-        }
-        else {
-            let $pos = view.state.doc.resolve(pos.pos);
-            targetNode = $pos.parent;
-            targetPos = $pos.depth ? $pos.before() : 0;
-        }
-        const target = flushed ? null : event.target;
-        const targetDesc = target ? view.docView.nearestDesc(target, true) : null;
-        this.target = targetDesc && targetDesc.nodeDOM.nodeType == 1 ? targetDesc.nodeDOM : null;
-        let { selection } = view.state;
-        if (event.button == 0 &&
-            (targetNode.type.spec.draggable && targetNode.type.spec.selectable !== false ||
-                selection instanceof NodeSelection && selection.from <= targetPos && selection.to > targetPos))
-            this.mightDrag = {
-                node: targetNode,
-                pos: targetPos,
-                addAttr: !!(this.target && !this.target.draggable),
-                setUneditable: !!(this.target && gecko && !this.target.hasAttribute("contentEditable"))
-            };
-        if (this.target && this.mightDrag && (this.mightDrag.addAttr || this.mightDrag.setUneditable)) {
-            this.view.domObserver.stop();
-            if (this.mightDrag.addAttr)
-                this.target.draggable = true;
-            if (this.mightDrag.setUneditable)
-                setTimeout(() => {
-                    if (this.view.input.mouseDown == this)
-                        this.target.setAttribute("contentEditable", "false");
-                }, 20);
-            this.view.domObserver.start();
-        }
-        setSelectionOrigin(view, "pointer");
-    }
-    done() {
-        super.done();
-        if (this.mightDrag && this.target) {
-            this.view.domObserver.stop();
-            if (this.mightDrag.addAttr)
-                this.target.removeAttribute("draggable");
-            if (this.mightDrag.setUneditable)
-                this.target.removeAttribute("contentEditable");
-            this.view.domObserver.start();
-        }
-        if (this.delayedSelectionSync)
-            setTimeout(() => {
-                if (!this.view.isDestroyed)
-                    selectionToDOM(this.view);
-            });
+    maybeRunHandler(pos, event) {
+        let handler = this.type == "singleClick" ? handleSingleClick
+            : this.type == "doubleClick" ? handleDoubleClick : handleTripleClick;
+        return !!handler(this.view, pos.pos, pos.inside, event, this.selectNode);
     }
     up(event) {
         this.done();
         if (!this.view.dom.contains(event.target))
             return;
-        let pos = this.pos;
+        let pos = this.startPos;
         if (this.view.state.doc != this.startDoc)
             pos = this.view.posAtCoords(eventCoords(event));
-        this.updateAllowDefault(event);
-        if (this.allowDefault || !pos) {
-            setSelectionOrigin(this.view, "pointer");
-        }
-        else if (handleSingleClick(this.view, pos.pos, pos.inside, event, this.selectNode)) {
-            event.preventDefault();
-        }
-        else if (event.button == 0 &&
-            (this.flushed ||
-                // Safari ignores clicks on draggable elements
-                (safari && this.mightDrag && !this.mightDrag.node.isAtom) ||
-                // Chrome will sometimes treat a node selection as a
-                // cursor, but still report that the node is selected
-                // when asked through getSelection. You'll then get a
-                // situation where clicking at the point where that
-                // (hidden) cursor is doesn't change the selection, and
-                // thus doesn't get a reaction from ProseMirror. This
-                // works around that.
-                (chrome && !this.view.state.selection.visible &&
-                    Math.min(Math.abs(pos.pos - this.view.state.selection.from), Math.abs(pos.pos - this.view.state.selection.to)) <= 2))) {
-            updateSelection(this.view, Selection.near(this.view.state.doc.resolve(pos.pos)));
-            event.preventDefault();
-        }
-        else {
-            setSelectionOrigin(this.view, "pointer");
-        }
+        if (!pos)
+            return;
+        let handled = false;
+        if (!this.didMove)
+            handled = this.maybeRunHandler(pos, event);
+        if (!handled && this.lastPos < 0)
+            this.select(pos);
+        event.preventDefault();
     }
     move(event) {
-        this.updateAllowDefault(event);
-        setSelectionOrigin(this.view, "pointer");
-        super.move(event);
-    }
-    updateAllowDefault(event) {
-        if (!this.allowDefault && (Math.abs(this.event.x - event.clientX) > 4 ||
-            Math.abs(this.event.y - event.clientY) > 4))
-            this.allowDefault = true;
-    }
-    delaySelUpdate() {
-        if (!this.allowDefault)
-            return false;
-        this.delayedSelectionSync = true;
-        return true;
-    }
-}
-class TripleClickDrag extends MouseDown {
-    constructor(view, startSelection) {
-        super(view);
-        this.startSelection = startSelection;
-        this.startDoc = view.state.doc;
-    }
-    move(event) {
-        if (event.buttons == 0 || this.view.isDestroyed || !this.view.state.doc.eq(this.startDoc)) {
+        if (event.buttons == 0) {
             this.done();
             return;
         }
+        if (!this.didMove &&
+            (Math.abs(this.event.x - event.clientX) > 8 || Math.abs(this.event.y - event.clientY) > 8)) {
+            this.didMove = true;
+            this.mightDrag = false;
+        }
+        if (!this.mightDrag) {
+            let pos = this.view.posAtCoords(eventCoords(event));
+            if (pos)
+                this.select(pos);
+        }
         event.preventDefault();
-        setSelectionOrigin(this.view, "pointer");
-        let pos = this.view.posAtCoords(eventCoords(event));
-        let target = pos && selectionForTripleClick(this.view, pos.inside, false);
-        if (!target)
+    }
+    select(pos) {
+        if (pos.pos == this.lastPos)
             return;
-        let { doc } = this.view.state, start = this.startSelection;
-        let [anchor, head] = target.from < start.from ? [start.to, target.from] : [start.from, target.to];
-        updateSelection(this.view, TextSelection.create(doc, anchor, head));
+        let first = this.lastPos < 0;
+        if (!first)
+            this.didMove = true;
+        this.lastPos = pos.pos;
+        let { view } = this, { doc } = view.state;
+        let selection = this.type == "singleClick" ? clickedRange(view, doc, pos)
+            : this.type == "doubleClick" ? getWordAt(doc, pos.pos)
+                : selectionForTripleClick(doc, pos.inside, first);
+        if (!selection)
+            return;
+        if (first && !this.extend) {
+            this.anchorRange = selection;
+        }
+        else if (!first || this.extend) {
+            if (!doc.eq(this.anchorDoc))
+                this.restoreAnchor();
+            if (this.anchorRange && this.anchorRange.from < selection.from)
+                selection = selectionBetween(view, doc.resolve(this.anchorRange.from), doc.resolve(selection.to));
+            else if (this.anchorRange && this.anchorRange.to > selection.to)
+                selection = selectionBetween(view, doc.resolve(this.anchorRange.to), doc.resolve(selection.from));
+        }
+        if (first || !selection.eq(view.state.selection)) {
+            view.input.mouseSelecting = pos;
+            view.dispatch(view.state.tr.setSelection(selection).setMeta("pointer", true).scrollIntoView());
+            view.input.mouseSelecting = null;
+        }
+    }
+    restoreAnchor() {
+        let range = this.anchorRange;
+        if (!range)
+            return;
+        let oldDoc = this.anchorDoc, newDoc = this.view.state.doc;
+        let diffStart = oldDoc.content.findDiffStart(newDoc.content), diffEnd;
+        if (diffStart != null && diffStart >= range.to) ;
+        else if ((diffEnd = oldDoc.content.findDiffEnd(newDoc.content)) && diffEnd.a <= range.from) {
+            // Change is before the anchor. Offset
+            let offset = newDoc.content.size - oldDoc.content.size;
+            this.anchorRange = { from: range.from + offset, to: range.to + offset };
+        }
+        else {
+            // Try to re-query the screen coords
+            let base = docBase(this.view);
+            let pos = this.view.posAtCoords({ left: this.anchorOffset.x + base.x, top: this.anchorOffset.y + base.y });
+            if (!pos) {
+                this.anchorRange = null;
+            }
+            else {
+                this.anchorRange = this.type == "singleClick" ? clickedRange(this.view, newDoc, pos)
+                    : this.type == "doubleClick" ? getWordAt(newDoc, pos.pos)
+                        : selectionForTripleClick(newDoc, pos.inside, false);
+            }
+        }
+        this.anchorDoc = newDoc;
     }
 }
-handlers.touchstart = view => {
+function docBase(view) {
+    let rect = view.dom.getBoundingClientRect();
+    return { x: rect.left - view.dom.scrollLeft, y: rect.top - view.dom.scrollTop };
+}
+function clickedRange(view, doc, pos) {
+    if (pos.inside > -1) {
+        let target = doc.nodeAt(pos.inside);
+        if (target.isAtom && NodeSelection.isSelectable(target))
+            return NodeSelection.create(doc, pos.inside);
+    }
+    let $pos = doc.resolve(pos.pos);
+    return selectionBetween(view, $pos, $pos, pos.affinity);
+}
+function isInSelection(view, event) {
+    let { selection } = view.state;
+    if (selection.empty)
+        return false;
+    let sel = view.domSelection();
+    if (!sel || sel.rangeCount == 0)
+        return true;
+    let rects = sel.getRangeAt(0).getClientRects();
+    for (let i = 0; i < rects.length; i++) {
+        let rect = rects[i];
+        if (rect.left <= event.clientX && rect.right >= event.clientX &&
+            rect.top <= event.clientY && rect.bottom >= event.clientY)
+            return true;
+    }
+    return false;
+}
+handlers.touchstart = (view, event) => {
     view.input.lastTouch = Date.now();
-    forceDOMFlush(view);
+    endComposition(view);
     setSelectionOrigin(view, "pointer");
+    let pos = touchCoords(event);
+    if (pos)
+        view.input.activeTouch = Object.assign({ start: Date.now() }, pos);
 };
 handlers.touchmove = view => {
     view.input.lastTouch = Date.now();
     setSelectionOrigin(view, "pointer");
 };
-handlers.contextmenu = view => forceDOMFlush(view);
-function inOrNearComposition(view, event) {
-    if (view.composing)
-        return true;
-    // See https://www.stum.de/2016/06/24/handling-ime-events-in-javascript/.
-    // On Japanese input method editors (IMEs), the Enter key is used to confirm character
-    // selection. On Safari, when Enter is pressed, compositionend and keydown events are
-    // emitted. The keydown event triggers newline insertion, which we don't want.
-    // This method returns true if the keydown event should be ignored.
-    // We only ignore it once, as pressing Enter a second time *should* insert a newline.
-    // Furthermore, the keydown event timestamp must be close to the compositionEndedAt timestamp.
-    // This guards against the case where compositionend is triggered without the keyboard
-    // (e.g. character confirmation may be done with the mouse), and keydown is triggered
-    // afterwards- we wouldn't want to ignore the keydown event in this case.
-    if (safari && Math.abs(Date.now() - view.input.compositionEndedAt) < 500) {
-        view.input.compositionEndedAt = -2e8;
-        return true;
-    }
-    return false;
-}
+handlers.touchend = view => {
+    view.input.lastTouch = Date.now();
+};
+handlers.touchcancel = view => {
+    view.input.lastTouch = Date.now();
+    view.input.activeTouch = null;
+};
+handlers.contextmenu = view => endComposition(view);
 // Drop active composition after 5 seconds of inactivity on Android
 const timeoutComposition = android ? 5000 : -1;
 editHandlers.compositionstart = editHandlers.compositionupdate = view => {
     if (!view.composing) {
         view.domObserver.flush();
         let { state } = view, $pos = state.selection.$to;
-        if (state.selection instanceof TextSelection &&
+        if (state.selection instanceof TextSelection && state.selection.empty &&
             (state.storedMarks ||
                 (!$pos.textOffset && $pos.parentOffset && $pos.nodeBefore.marks.some(m => m.type.spec.inclusive === false)) ||
                 chrome && windows$1 && selectionBeforeUneditable(view))) { // Issue #1500
@@ -11014,13 +11521,13 @@ editHandlers.compositionstart = editHandlers.compositionupdate = view => {
             // In firefox, if the cursor is after but outside a marked node,
             // the inserted text won't inherit the marks. So this moves it
             // inside if necessary.
-            if (gecko && state.selection.empty && $pos.parentOffset && !$pos.textOffset && $pos.nodeBefore.marks.length) {
-                let sel = view.domSelectionRange();
-                for (let node = sel.focusNode, offset = sel.focusOffset; node && node.nodeType == 1 && offset != 0;) {
+            if (gecko && view.domSel.active && state.selection.empty &&
+                $pos.parentOffset && !$pos.textOffset && $pos.nodeBefore.marks.length) {
+                for (let { focusNode: node, focusOffset: offset } = view.domSel.range; node && isElt(node) && offset != 0;) {
                     let before = offset < 0 ? node.lastChild : node.childNodes[offset - 1];
                     if (!before)
                         break;
-                    if (before.nodeType == 3) {
+                    if (isText(before)) {
                         let sel = view.domSelection();
                         if (sel)
                             sel.collapse(before, before.nodeValue.length);
@@ -11038,26 +11545,31 @@ editHandlers.compositionstart = editHandlers.compositionupdate = view => {
     scheduleComposeEnd(view, timeoutComposition);
 };
 function selectionBeforeUneditable(view) {
-    let { focusNode, focusOffset } = view.domSelectionRange();
-    if (!focusNode || focusNode.nodeType != 1 || focusOffset >= focusNode.childNodes.length)
+    let { focusNode, focusOffset } = view.domSel.range;
+    if (!focusNode || !isElt(focusNode) || focusOffset >= focusNode.childNodes.length)
         return false;
     let next = focusNode.childNodes[focusOffset];
-    return next.nodeType == 1 && next.contentEditable == "false";
+    return isElt(next) && next.contentEditable == "false";
 }
 editHandlers.compositionend = (view, event) => {
-    if (view.composing) {
-        view.input.composing = false;
-        view.input.compositionEndedAt = Date.now();
-        view.input.compositionPendingChanges = view.domObserver.pendingRecords().length ? view.input.compositionID : 0;
-        view.input.compositionNode = null;
-        if (view.input.badSafariComposition)
-            view.domObserver.forceFlush();
-        else if (view.input.compositionPendingChanges)
-            Promise.resolve().then(() => view.domObserver.flush());
-        view.input.compositionID++;
-        scheduleComposeEnd(view, 20);
-    }
+    if (view.composing)
+        leaveComposition(view);
 };
+function leaveComposition(view, sync = false) {
+    view.input.composing = false;
+    view.input.compositionEndedAt = Date.now();
+    view.input.compositionPendingChanges = view.domObserver.pendingRecords().length ? view.input.compositionID : 0;
+    view.input.compositionNode = null;
+    if (view.input.badSafariComposition)
+        view.domObserver.forceFlush();
+    else if (view.input.compositionPendingChanges)
+        Promise.resolve().then(() => view.domObserver.flush());
+    view.input.compositionID++;
+    if (sync)
+        endComposition(view);
+    else
+        scheduleComposeEnd(view, 20);
+}
 function scheduleComposeEnd(view, delay) {
     clearTimeout(view.input.composingTimeout);
     if (delay > -1)
@@ -11068,15 +11580,15 @@ function clearComposition(view) {
         view.input.composing = false;
         view.input.compositionEndedAt = Date.now();
     }
-    while (view.input.compositionNodes.length > 0)
-        view.input.compositionNodes.pop().markParentsDirty();
+    for (let node; node = view.input.compositionNodes.pop();)
+        node.markParentDamage();
 }
 function findCompositionNode(view) {
-    let sel = view.domSelectionRange();
-    if (!sel.focusNode)
+    let sel = view.domSel.range;
+    if (!view.domSel.active || !sel.focusNode)
         return null;
-    let textBefore = textNodeBefore$1(sel.focusNode, sel.focusOffset);
-    let textAfter = textNodeAfter$1(sel.focusNode, sel.focusOffset);
+    let textBefore = textNodeBefore(sel.focusNode, sel.focusOffset);
+    let textAfter = textNodeAfter(sel.focusNode, sel.focusOffset);
     if (textBefore && textAfter && textBefore != textAfter) {
         let descAfter = textAfter.pmViewDesc, lastChanged = view.domObserver.lastChangedTextNode;
         if (textBefore == lastChanged || textAfter == lastChanged)
@@ -11100,17 +11612,15 @@ function endComposition(view, restarting = false) {
         return;
     view.domObserver.forceFlush();
     clearComposition(view);
-    if (restarting || view.docView && view.docView.dirty) {
-        let sel = selectionFromDOM(view), cur = view.state.selection;
+    if (restarting || view.docView && view.docView.damage) {
+        let sel = selectionFromDOM(view, view.domSel.readRange()), cur = view.state.selection;
         if (sel && !sel.eq(cur))
             view.dispatch(view.state.tr.setSelection(sel));
         else if ((view.markCursor || restarting) && !cur.$from.node(cur.$from.sharedDepth(cur.to)).inlineContent)
             view.dispatch(view.state.tr.deleteSelection());
         else
             view.updateState(view.state);
-        return true;
     }
-    return false;
 }
 function captureCopy(view, dom) {
     // The extra wrapper is somehow necessary on IE/Edge to prevent the
@@ -11134,11 +11644,10 @@ function captureCopy(view, dom) {
         view.focus();
     }, 50);
 }
-// This is very crude, but unfortunately both these browsers _pretend_
-// that they have a clipboard API—all the objects and methods are
-// there, they just don't work, and they are hard to test.
-const brokenClipboardAPI = (ie$1 && ie_version < 15) ||
-    (ios && webkit_version < 604);
+// This is very crude, but unfortunately old iOS Safari versions
+// _pretend_ that they have a clipboard API—all the objects and
+// methods are there, they just don't work, and they are hard to test.
+const brokenClipboardAPI = ios && webkit_version < 604;
 handlers.copy = editHandlers.cut = (view, _event) => {
     let event = _event;
     let sel = view.state.selection, cut = event.type == "cut";
@@ -11184,7 +11693,7 @@ function capturePaste(view, event) {
 }
 function doPaste(view, text, html, preferPlain, event) {
     let slice = parseFromClipboard(view, text, html, preferPlain, view.state.selection.$from);
-    if (view.someProp("handlePaste", f => f(view, event, slice || Slice.empty)))
+    if (view.someProp("handlePaste", f => f(view, event, slice || Slice.empty, preferPlain)))
         return true;
     if (!slice)
         return false;
@@ -11241,10 +11750,10 @@ handlers.dragstart = (view, _event) => {
     let pos = sel.empty ? null : view.posAtCoords(eventCoords(event));
     let node;
     if (pos && pos.pos >= sel.from && pos.pos <= (sel instanceof NodeSelection ? sel.to - 1 : sel.to)) ;
-    else if (mouseDown && mouseDown.mightDrag) {
+    else if (mouseDown && typeof mouseDown.mightDrag == "object") {
         node = NodeSelection.create(view.state.doc, mouseDown.mightDrag.pos);
     }
-    else if (event.target && event.target.nodeType == 1) {
+    else if (event.target && isElt(event.target)) {
         let desc = view.docView.nearestDesc(event.target, true);
         if (desc && desc.node.type.spec.draggable && desc != view.docView)
             node = NodeSelection.create(view.state.doc, desc.posBefore);
@@ -11335,24 +11844,25 @@ function handleDrop(view, event, dragging) {
 handlers.focus = view => {
     view.input.lastFocus = Date.now();
     if (!view.focused) {
-        view.domObserver.stop();
-        view.dom.classList.add("ProseMirror-focused");
-        view.domObserver.start();
+        view.domObserver.stopped(() => view.dom.classList.add("ProseMirror-focused"));
         view.focused = true;
-        setTimeout(() => {
-            if (view.docView && view.hasFocus() && !view.domObserver.currentSelection.eq(view.domSelectionRange()))
-                selectionToDOM(view);
-        }, 20);
+        view.domSel.read();
+        if (!view.domSel.synced) {
+            let startSel = view.domSel.range;
+            setTimeout(() => {
+                let curSel = view.domSel.readRange();
+                if (curSel && startSel.eq(curSel))
+                    view.domSel.sync();
+            }, 20);
+        }
     }
 };
 handlers.blur = (view, _event) => {
     let event = _event;
     if (view.focused) {
-        view.domObserver.stop();
-        view.dom.classList.remove("ProseMirror-focused");
-        view.domObserver.start();
+        view.domObserver.stopped(() => view.dom.classList.remove("ProseMirror-focused"));
         if (event.relatedTarget && view.dom.contains(event.relatedTarget))
-            view.domObserver.currentSelection.clear();
+            view.domSel.deactivate();
         view.focused = false;
     }
 };
@@ -11366,12 +11876,12 @@ handlers.beforeinput = (view, _event) => {
         view.domObserver.flushSoon();
         let { domChangeCount } = view.input;
         setTimeout(() => {
-            if (view.input.domChangeCount != domChangeCount)
+            if (view.input.domChangeCount != domChangeCount || view.domObserver.pendingRecords().length)
                 return; // Event already had some effect
             // This bug tends to close the virtual keyboard, so we refocus
             view.dom.blur();
             view.focus();
-            if (view.someProp("handleKeyDown", f => f(view, keyEvent(8, "Backspace"))))
+            if (dispatchKey(view, "Backspace"))
                 return;
             let { $cursor } = view.state.selection;
             // Crude approximation of backspace behavior when no command handled it
@@ -11394,6 +11904,23 @@ function compareObjs(a, b) {
         if (!(p in a))
             return false;
     return true;
+}
+class FragmentCursor {
+    constructor(frag) {
+        this.frag = frag;
+        this.index = 0;
+        this.off = 0;
+    }
+    nodeAt(off) {
+        while (this.off <= off && this.index < this.frag.childCount) {
+            let next = this.frag.child(this.index);
+            if (this.off == off)
+                return next;
+            this.off += next.nodeSize;
+            this.index++;
+        }
+        return null;
+    }
 }
 class WidgetType {
     constructor(toDOM, spec) {
@@ -11450,9 +11977,9 @@ class NodeType {
             return null;
         return new Decoration(from.pos - offset, to.pos - offset, this);
     }
-    valid(node, span) {
-        let { index, offset } = node.content.findIndex(span.from), child;
-        return offset == span.from && !(child = node.child(index)).isText && offset + child.nodeSize == span.to;
+    valid(node, span, cursor) {
+        let found = cursor.nodeAt(span.from);
+        return !!found && !found.isText && span.from + found.nodeSize == span.to;
     }
     eq(other) {
         return this == other ||
@@ -11585,11 +12112,17 @@ class DecorationSet {
     findInner(start, end, result, offset, predicate) {
         for (let i = 0; i < this.local.length; i++) {
             let span = this.local[i];
-            if (span.from <= end && span.to >= start && (!predicate || predicate(span.spec)))
+            // Spans are sorted by start position.
+            if (span.from > end)
+                break;
+            if (span.to >= start && (!predicate || predicate(span.spec)))
                 result.push(span.copy(span.from + offset, span.to + offset));
         }
         for (let i = 0; i < this.children.length; i += 3) {
-            if (this.children[i] < end && this.children[i + 1] > start) {
+            // Children are sorted by start position.
+            if (this.children[i] >= end)
+                break;
+            if (this.children[i + 1] > start) {
                 let childOff = this.children[i] + 1;
                 this.children[i + 2].findInner(start - childOff, end - childOff, result, offset + childOff, predicate);
             }
@@ -11600,24 +12133,31 @@ class DecorationSet {
     document.
     */
     map(mapping, doc, options) {
+        var _a;
         if (this == empty || mapping.maps.length == 0)
             return this;
-        return this.mapInner(mapping, doc, 0, 0, options || noSpec);
+        let composed = StepMap.empty;
+        for (let i = mapping.from; i < mapping.to; i++)
+            composed = composed.compose(mapping.maps[i]);
+        return this.mapInner(doc, 0, 0, { mapping, composed, onRemove: (_a = options === null || options === void 0 ? void 0 : options.onRemove) !== null && _a !== void 0 ? _a : (() => { }) });
     }
     /**
     @internal
     */
-    mapInner(mapping, node, offset, oldOffset, options) {
+    mapInner(node, offset, oldOffset, cx) {
         let newLocal;
-        for (let i = 0; i < this.local.length; i++) {
-            let mapped = this.local[i].map(mapping, offset, oldOffset);
-            if (mapped && mapped.type.valid(node, mapped))
-                (newLocal || (newLocal = [])).push(mapped);
-            else if (options.onRemove)
-                options.onRemove(this.local[i].spec);
+        if (this.local.length) {
+            let cur = new FragmentCursor(node.content);
+            for (let i = 0; i < this.local.length; i++) {
+                let mapped = this.local[i].map(cx.mapping, offset, oldOffset);
+                if (mapped && mapped.type.valid(node, mapped, cur))
+                    (newLocal || (newLocal = [])).push(mapped);
+                else if (cx.onRemove)
+                    cx.onRemove(this.local[i].spec);
+            }
         }
         if (this.children.length)
-            return mapChildren(this.children, newLocal || [], mapping, node, offset, oldOffset, options);
+            return mapChildren(this.children, newLocal || [], node, offset, oldOffset, cx);
         else
             return newLocal ? new DecorationSet(newLocal.sort(byPos), none) : empty;
     }
@@ -11650,10 +12190,13 @@ class DecorationSet {
                 children.splice(childIndex, 0, childOffset, childOffset + childNode.nodeSize, buildTree(found, childNode, baseOffset + 1, noSpec));
             childIndex += 3;
         });
-        let local = moveSpans(childIndex ? withoutNulls(decorations) : decorations, -offset);
-        for (let i = 0; i < local.length; i++)
-            if (!local[i].type.valid(doc, local[i]))
-                local.splice(i--, 1);
+        let local = moveSpans(childIndex ? withoutNulls(decorations) : decorations, -offset).sort(byPos);
+        if (local.length) {
+            let cur = new FragmentCursor(doc.content);
+            for (let i = 0; i < local.length; i++)
+                if (!local[i].type.valid(doc, local[i], cur))
+                    local.splice(i--, 1);
+        }
         return new DecorationSet(local.length ? this.local.concat(local).sort(byPos) : this.local, children || this.children);
     }
     /**
@@ -11710,12 +12253,21 @@ class DecorationSet {
         if (node.isLeaf)
             return DecorationSet.empty;
         let child, local;
-        for (let i = 0; i < this.children.length; i += 3)
-            if (this.children[i] >= offset) {
-                if (this.children[i] == offset)
-                    child = this.children[i + 2];
+        // Children are sorted triples of start, end, and decoration set.
+        let low = 0, high = this.children.length / 3;
+        while (low < high) {
+            let mid = (low + high) >>> 1, index = mid * 3, start = this.children[index];
+            if (start < offset) {
+                low = mid + 1;
+            }
+            else if (start > offset) {
+                high = mid;
+            }
+            else {
+                child = this.children[index + 2];
                 break;
             }
+        }
         let start = offset + 1, end = start + node.content.size;
         for (let i = 0; i < this.local.length; i++) {
             let dec = this.local[i];
@@ -11853,30 +12405,31 @@ class DecorationGroup {
             this.members[i].forEachSet(f);
     }
 }
-function mapChildren(oldChildren, newLocal, mapping, node, offset, oldOffset, options) {
-    let children = oldChildren.slice();
-    // Mark the children that are directly touched by changes, and
-    // move those that are after the changes.
-    for (let i = 0, baseOffset = oldOffset; i < mapping.maps.length; i++) {
-        let moved = 0;
-        mapping.maps[i].forEach((oldStart, oldEnd, newStart, newEnd) => {
-            let dSize = (newEnd - newStart) - (oldEnd - oldStart);
-            for (let i = 0; i < children.length; i += 3) {
-                let end = children[i + 1];
-                if (end < 0 || oldStart > end + baseOffset - moved)
-                    continue;
-                let start = children[i] + baseOffset - moved;
-                if (oldEnd >= start) {
-                    children[i + 1] = oldStart <= start ? -2 : -1;
-                }
-                else if (oldStart >= baseOffset && dSize) {
-                    children[i] += dSize;
-                    children[i + 1] += dSize;
-                }
+function mapChildren(oldChildren, newLocal, node, offset, oldOffset, cx) {
+    let children = oldChildren.slice(), rs = cx.composed.ranges;
+    // Mark the children that are directly touched by changes, and move
+    // those that are after the changes. Setting the end position to -1
+    // means a child has changes in it, but doesn't have changes
+    // crossing its boundaries. -2 means the boundaries are changed, and
+    // we need to rebuild the decoration tree for that node.
+    for (let i = 0; i < children.length; i += 3) {
+        let start = children[i], end = children[i + 1];
+        let startPos = start + oldOffset, endPos = end + oldOffset;
+        for (let j = 0; j < rs.length;) {
+            let from = rs[j++], del = rs[j++], ins = rs[j++], to = from + del;
+            if (from > endPos)
+                break;
+            if (to >= startPos) {
+                end = Math.min(end, from <= startPos ? -2 : -1);
             }
-            moved += dSize;
-        });
-        baseOffset = mapping.maps[i].map(baseOffset, -1);
+            else if (from >= oldOffset && ins != del) {
+                start += ins - del;
+                if (end > -1)
+                    end += ins - del;
+            }
+        }
+        children[i] = start;
+        children[i + 1] = end;
     }
     // Find the child nodes that still correspond to a single node,
     // recursively call mapInner on them and update their positions.
@@ -11888,18 +12441,18 @@ function mapChildren(oldChildren, newLocal, mapping, node, offset, oldOffset, op
                 children[i + 1] = -1;
                 continue;
             }
-            let from = mapping.map(oldChildren[i] + oldOffset), fromLocal = from - offset;
+            let from = cx.mapping.map(oldChildren[i] + oldOffset), fromLocal = from - offset;
             if (fromLocal < 0 || fromLocal >= node.content.size) {
                 mustRebuild = true;
                 continue;
             }
             // Must read oldChildren because children was tagged with -1
-            let to = mapping.map(oldChildren[i + 1] + oldOffset, -1), toLocal = to - offset;
+            let to = cx.mapping.map(oldChildren[i + 1] + oldOffset, -1), toLocal = to - offset;
             let { index, offset: childOffset } = node.content.findIndex(fromLocal);
             let childNode = node.maybeChild(index);
             if (childNode && childOffset == fromLocal && childOffset + childNode.nodeSize == toLocal) {
                 let mapped = children[i + 2]
-                    .mapInner(mapping, childNode, from + 1, oldChildren[i] + oldOffset + 1, options);
+                    .mapInner(childNode, from + 1, oldChildren[i] + oldOffset + 1, cx);
                 if (mapped != empty) {
                     children[i] = fromLocal;
                     children[i + 1] = toLocal;
@@ -11916,8 +12469,8 @@ function mapChildren(oldChildren, newLocal, mapping, node, offset, oldOffset, op
         }
     // Remaining children must be collected and rebuilt into the appropriate structure
     if (mustRebuild) {
-        let decorations = mapAndGatherRemainingDecorations(children, oldChildren, newLocal, mapping, offset, oldOffset, options);
-        let built = buildTree(decorations, node, 0, options);
+        let decorations = mapAndGatherRemainingDecorations(children, oldChildren, newLocal, offset, oldOffset, cx);
+        let built = buildTree(decorations, node, 0, cx);
         newLocal = built.local;
         for (let i = 0; i < children.length; i += 3)
             if (children[i + 1] < 0) {
@@ -11943,15 +12496,15 @@ function moveSpans(spans, offset) {
     }
     return result;
 }
-function mapAndGatherRemainingDecorations(children, oldChildren, decorations, mapping, offset, oldOffset, options) {
+function mapAndGatherRemainingDecorations(children, oldChildren, decorations, offset, oldOffset, cx) {
     // Gather all decorations from the remaining marked children
     function gather(set, oldOffset) {
         for (let i = 0; i < set.local.length; i++) {
-            let mapped = set.local[i].map(mapping, offset, oldOffset);
+            let mapped = set.local[i].map(cx.mapping, offset, oldOffset);
             if (mapped)
                 decorations.push(mapped);
-            else if (options.onRemove)
-                options.onRemove(set.local[i].spec);
+            else if (cx.onRemove)
+                cx.onRemove(set.local[i].spec);
         }
         for (let i = 0; i < set.children.length; i += 3)
             gather(set.children[i + 2], set.children[i] + oldOffset + 1);
@@ -11996,12 +12549,15 @@ function buildTree(spans, node, offset, options) {
         }
     });
     let locals = moveSpans(hasNulls ? withoutNulls(spans) : spans, -offset).sort(byPos);
-    for (let i = 0; i < locals.length; i++)
-        if (!locals[i].type.valid(node, locals[i])) {
-            if (options.onRemove)
-                options.onRemove(locals[i].spec);
-            locals.splice(i--, 1);
-        }
+    if (locals.length) {
+        let cur = new FragmentCursor(node.content);
+        for (let i = 0; i < locals.length; i++)
+            if (!locals[i].type.valid(node, locals[i], cur)) {
+                if (options.onRemove)
+                    options.onRemove(locals[i].spec);
+                locals.splice(i--, 1);
+            }
+    }
     return locals.length || children.length ? new DecorationSet(locals, children) : empty;
 }
 // Used to sort decorations so that ones with a low start position
@@ -12065,402 +12621,6 @@ function viewDecorations(view) {
     return DecorationGroup.from(found);
 }
 
-const observeOptions = {
-    childList: true,
-    characterData: true,
-    characterDataOldValue: true,
-    attributes: true,
-    attributeOldValue: true,
-    subtree: true
-};
-// IE11 has very broken mutation observers, so we also listen to DOMCharacterDataModified
-const useCharData = ie$1 && ie_version <= 11;
-class SelectionState {
-    constructor() {
-        this.anchorNode = null;
-        this.anchorOffset = 0;
-        this.focusNode = null;
-        this.focusOffset = 0;
-    }
-    set(sel) {
-        this.anchorNode = sel.anchorNode;
-        this.anchorOffset = sel.anchorOffset;
-        this.focusNode = sel.focusNode;
-        this.focusOffset = sel.focusOffset;
-    }
-    clear() {
-        this.anchorNode = this.focusNode = null;
-    }
-    eq(sel) {
-        return sel.anchorNode == this.anchorNode && sel.anchorOffset == this.anchorOffset &&
-            sel.focusNode == this.focusNode && sel.focusOffset == this.focusOffset;
-    }
-}
-class DOMObserver {
-    constructor(view, handleDOMChange) {
-        this.view = view;
-        this.handleDOMChange = handleDOMChange;
-        this.queue = [];
-        this.flushingSoon = -1;
-        this.observer = null;
-        this.currentSelection = new SelectionState;
-        this.onCharData = null;
-        this.suppressingSelectionUpdates = false;
-        this.lastChangedTextNode = null;
-        this.observer = window.MutationObserver &&
-            new window.MutationObserver(mutations => {
-                for (let i = 0; i < mutations.length; i++)
-                    this.queue.push(mutations[i]);
-                if (ie$1 && ie_version <= 11 && mutations.some(m => m.type == "childList" && m.removedNodes.length ||
-                    m.type == "characterData" && m.oldValue.length > m.target.nodeValue.length)) {
-                    // IE11 will sometimes (on backspacing out a single character
-                    // text node after a BR node) call the observer callback
-                    // before actually updating the DOM, which will cause
-                    // ProseMirror to miss the change (see #930)
-                    this.flushSoon();
-                }
-                else if (safari && view.composing && mutations.some(m => m.type == "childList" && m.target.nodeName == "TR")) {
-                    // Safari does weird stuff when finishing a composition in a
-                    // table cell, which tends to involve inserting inappropriate
-                    // nodes in the table row.
-                    view.input.badSafariComposition = true;
-                    this.flushSoon();
-                }
-                else {
-                    this.flush();
-                }
-            });
-        if (useCharData) {
-            this.onCharData = e => {
-                this.queue.push({ target: e.target, type: "characterData", oldValue: e.prevValue });
-                this.flushSoon();
-            };
-        }
-        this.onSelectionChange = this.onSelectionChange.bind(this);
-    }
-    flushSoon() {
-        if (this.flushingSoon < 0)
-            this.flushingSoon = window.setTimeout(() => { this.flushingSoon = -1; this.flush(); }, 20);
-    }
-    forceFlush() {
-        if (this.flushingSoon > -1) {
-            window.clearTimeout(this.flushingSoon);
-            this.flushingSoon = -1;
-            this.flush();
-        }
-    }
-    start() {
-        if (this.observer) {
-            this.observer.takeRecords();
-            this.observer.observe(this.view.dom, observeOptions);
-        }
-        if (this.onCharData)
-            this.view.dom.addEventListener("DOMCharacterDataModified", this.onCharData);
-        this.connectSelection();
-    }
-    stop() {
-        if (this.observer) {
-            let take = this.observer.takeRecords();
-            if (take.length) {
-                for (let i = 0; i < take.length; i++)
-                    this.queue.push(take[i]);
-                window.setTimeout(() => this.flush(), 20);
-            }
-            this.observer.disconnect();
-        }
-        if (this.onCharData)
-            this.view.dom.removeEventListener("DOMCharacterDataModified", this.onCharData);
-        this.disconnectSelection();
-    }
-    connectSelection() {
-        this.view.dom.ownerDocument.addEventListener("selectionchange", this.onSelectionChange);
-    }
-    disconnectSelection() {
-        this.view.dom.ownerDocument.removeEventListener("selectionchange", this.onSelectionChange);
-    }
-    suppressSelectionUpdates() {
-        this.suppressingSelectionUpdates = true;
-        setTimeout(() => this.suppressingSelectionUpdates = false, 50);
-    }
-    onSelectionChange() {
-        if (!hasFocusAndSelection(this.view))
-            return;
-        if (this.suppressingSelectionUpdates)
-            return selectionToDOM(this.view);
-        // Deletions on IE11 fire their events in the wrong order, giving
-        // us a selection change event before the DOM changes are
-        // reported.
-        if (ie$1 && ie_version <= 11 && !this.view.state.selection.empty) {
-            let sel = this.view.domSelectionRange();
-            // Selection.isCollapsed isn't reliable on IE
-            if (sel.focusNode && isEquivalentPosition(sel.focusNode, sel.focusOffset, sel.anchorNode, sel.anchorOffset))
-                return this.flushSoon();
-        }
-        this.flush();
-    }
-    setCurSelection() {
-        this.currentSelection.set(this.view.domSelectionRange());
-    }
-    ignoreSelectionChange(sel) {
-        if (!sel.focusNode)
-            return true;
-        let ancestors = new Set, container;
-        for (let scan = sel.focusNode; scan; scan = parentNode(scan))
-            ancestors.add(scan);
-        for (let scan = sel.anchorNode; scan; scan = parentNode(scan))
-            if (ancestors.has(scan)) {
-                container = scan;
-                break;
-            }
-        let desc = container && this.view.docView.nearestDesc(container);
-        if (desc && desc.ignoreMutation({
-            type: "selection",
-            target: container.nodeType == 3 ? container.parentNode : container
-        })) {
-            this.setCurSelection();
-            return true;
-        }
-    }
-    pendingRecords() {
-        if (this.observer)
-            for (let mut of this.observer.takeRecords())
-                this.queue.push(mut);
-        return this.queue;
-    }
-    flush() {
-        let { view } = this;
-        if (!view.docView || this.flushingSoon > -1)
-            return;
-        let mutations = this.pendingRecords();
-        if (mutations.length)
-            this.queue = [];
-        let sel = view.domSelectionRange();
-        let newSel = !this.suppressingSelectionUpdates && !this.currentSelection.eq(sel) && hasFocusAndSelection(view) && !this.ignoreSelectionChange(sel);
-        let from = -1, to = -1, typeOver = false, added = [];
-        if (view.editable) {
-            for (let i = 0; i < mutations.length; i++) {
-                let result = this.registerMutation(mutations[i], added);
-                if (result) {
-                    from = from < 0 ? result.from : Math.min(result.from, from);
-                    to = to < 0 ? result.to : Math.max(result.to, to);
-                    if (result.typeOver)
-                        typeOver = true;
-                }
-            }
-        }
-        if (added.some(n => n.nodeName == "BR") &&
-            (view.input.lastKeyCode == 8 || view.input.lastKeyCode == 46 ||
-                chrome && (view.composing || view.input.compositionEndedAt > Date.now() - 50) &&
-                    mutations.some(m => m.type == "childList" && m.removedNodes.length))) {
-            // Browsers sometimes insert a bogus break node if you
-            // backspace out the last bit of text before an inline-flex node (#1552)
-            for (let node of added)
-                if (node.nodeName == "BR" && node.parentNode) {
-                    let after = node.nextSibling;
-                    while (after && after.nodeType == 1) {
-                        if (after.contentEditable == "false") {
-                            node.parentNode.removeChild(node);
-                            break;
-                        }
-                        after = after.firstChild;
-                    }
-                }
-        }
-        else if (gecko && added.length) {
-            let brs = added.filter(n => n.nodeName == "BR");
-            if (brs.length == 2) {
-                let [a, b] = brs;
-                if (a.parentNode && a.parentNode.parentNode == b.parentNode)
-                    b.remove();
-                else
-                    a.remove();
-            }
-            else {
-                let { focusNode } = this.currentSelection;
-                for (let br of brs) {
-                    let parent = br.parentNode;
-                    if (parent && parent.nodeName == "LI" && (!focusNode || blockParent(view, focusNode) != parent))
-                        br.remove();
-                }
-            }
-        }
-        let readSel = null;
-        // If it looks like the browser has reset the selection to the
-        // start of the document after focus, restore the selection from
-        // the state
-        if (from < 0 && newSel && view.input.lastFocus > Date.now() - 200 &&
-            Math.max(view.input.lastTouch, view.input.lastClick.time) < Date.now() - 300 &&
-            selectionCollapsed(sel) && (readSel = selectionFromDOM(view)) &&
-            readSel.eq(Selection.near(view.state.doc.resolve(0), 1))) {
-            view.input.lastFocus = 0;
-            selectionToDOM(view);
-            this.currentSelection.set(sel);
-            view.scrollToSelection();
-        }
-        else if (from > -1 || newSel) {
-            if (from > -1) {
-                view.docView.markDirty(from, to);
-                checkCSS(view);
-            }
-            if (view.input.badSafariComposition) {
-                view.input.badSafariComposition = false;
-                fixUpBadSafariComposition(view, added);
-            }
-            this.handleDOMChange(from, to, typeOver, added);
-            if (view.docView && view.docView.dirty)
-                view.updateState(view.state);
-            else if (!this.currentSelection.eq(sel))
-                selectionToDOM(view);
-            this.currentSelection.set(sel);
-        }
-    }
-    registerMutation(mut, added) {
-        // Ignore mutations inside nodes that were already noted as inserted
-        if (added.indexOf(mut.target) > -1)
-            return null;
-        let desc = this.view.docView.nearestDesc(mut.target);
-        if (mut.type == "attributes" &&
-            (desc == this.view.docView || mut.attributeName == "contenteditable" ||
-                // Firefox sometimes fires spurious events for null/empty styles
-                (mut.attributeName == "style" && !mut.oldValue && !mut.target.getAttribute("style"))))
-            return null;
-        if (!desc || desc.ignoreMutation(mut))
-            return null;
-        if (mut.type == "childList") {
-            for (let i = 0; i < mut.addedNodes.length; i++) {
-                let node = mut.addedNodes[i];
-                added.push(node);
-                if (node.nodeType == 3)
-                    this.lastChangedTextNode = node;
-            }
-            if (desc.contentDOM && desc.contentDOM != desc.dom && !desc.contentDOM.contains(mut.target))
-                return { from: desc.posBefore, to: desc.posAfter };
-            let prev = mut.previousSibling, next = mut.nextSibling;
-            if (ie$1 && ie_version <= 11 && mut.addedNodes.length) {
-                // IE11 gives us incorrect next/prev siblings for some
-                // insertions, so if there are added nodes, recompute those
-                for (let i = 0; i < mut.addedNodes.length; i++) {
-                    let { previousSibling, nextSibling } = mut.addedNodes[i];
-                    if (!previousSibling || Array.prototype.indexOf.call(mut.addedNodes, previousSibling) < 0)
-                        prev = previousSibling;
-                    if (!nextSibling || Array.prototype.indexOf.call(mut.addedNodes, nextSibling) < 0)
-                        next = nextSibling;
-                }
-            }
-            let fromOffset = prev && prev.parentNode == mut.target
-                ? domIndex(prev) + 1 : 0;
-            let from = desc.localPosFromDOM(mut.target, fromOffset, -1);
-            let toOffset = next && next.parentNode == mut.target
-                ? domIndex(next) : mut.target.childNodes.length;
-            let to = desc.localPosFromDOM(mut.target, toOffset, 1);
-            return { from, to };
-        }
-        else if (mut.type == "attributes") {
-            return { from: desc.posAtStart - desc.border, to: desc.posAtEnd + desc.border };
-        }
-        else { // "characterData"
-            this.lastChangedTextNode = mut.target;
-            return {
-                from: desc.posAtStart,
-                to: desc.posAtEnd,
-                // An event was generated for a text change that didn't change
-                // any text. Mark the dom change to fall back to assuming the
-                // selection was typed over with an identical value if it can't
-                // find another change.
-                typeOver: mut.target.nodeValue == mut.oldValue
-            };
-        }
-    }
-}
-let cssChecked = new WeakMap();
-let cssCheckWarned = false;
-function checkCSS(view) {
-    if (cssChecked.has(view))
-        return;
-    cssChecked.set(view, null);
-    if (['normal', 'nowrap', 'pre-line'].indexOf(getComputedStyle(view.dom).whiteSpace) !== -1) {
-        view.requiresGeckoHackNode = gecko;
-        if (cssCheckWarned)
-            return;
-        console["warn"]("ProseMirror expects the CSS white-space property to be set, preferably to 'pre-wrap'. It is recommended to load style/prosemirror.css from the prosemirror-view package.");
-        cssCheckWarned = true;
-    }
-}
-function rangeToSelectionRange(view, range) {
-    let anchorNode = range.startContainer, anchorOffset = range.startOffset;
-    let focusNode = range.endContainer, focusOffset = range.endOffset;
-    let currentAnchor = view.domAtPos(view.state.selection.anchor);
-    // Since such a range doesn't distinguish between anchor and head,
-    // use a heuristic that flips it around if its end matches the
-    // current anchor.
-    if (isEquivalentPosition(currentAnchor.node, currentAnchor.offset, focusNode, focusOffset))
-        [anchorNode, anchorOffset, focusNode, focusOffset] = [focusNode, focusOffset, anchorNode, anchorOffset];
-    return { anchorNode, anchorOffset, focusNode, focusOffset };
-}
-// Used to work around a Safari Selection/shadow DOM bug
-// Based on https://github.com/codemirror/dev/issues/414 fix
-function safariShadowSelectionRange(view, selection) {
-    if (selection.getComposedRanges) {
-        let range = selection.getComposedRanges(view.root)[0];
-        if (range)
-            return rangeToSelectionRange(view, range);
-    }
-    let found;
-    function read(event) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        found = event.getTargetRanges()[0];
-    }
-    // Because Safari (at least in 2018-2022) doesn't provide regular
-    // access to the selection inside a shadowRoot, we have to perform a
-    // ridiculous hack to get at it—using `execCommand` to trigger a
-    // `beforeInput` event so that we can read the target range from the
-    // event.
-    view.dom.addEventListener("beforeinput", read, true);
-    document.execCommand("indent");
-    view.dom.removeEventListener("beforeinput", read, true);
-    return found ? rangeToSelectionRange(view, found) : null;
-}
-function blockParent(view, node) {
-    for (let p = node.parentNode; p && p != view.dom; p = p.parentNode) {
-        let desc = view.docView.nearestDesc(p, true);
-        if (desc && desc.node.isBlock)
-            return p;
-    }
-    return null;
-}
-// Kludge for a Safari bug where, on ending a composition in an
-// otherwise empty table cell, it randomly moves the composed text
-// into the table row around that cell, greatly confusing everything
-// (#188).
-function fixUpBadSafariComposition(view, addedNodes) {
-    var _a;
-    let { focusNode, focusOffset } = view.domSelectionRange();
-    for (let node of addedNodes) {
-        if (((_a = node.parentNode) === null || _a === void 0 ? void 0 : _a.nodeName) == "TR") {
-            let nextCell = node.nextSibling;
-            while (nextCell && (nextCell.nodeName != "TD" && nextCell.nodeName != "TH"))
-                nextCell = nextCell.nextSibling;
-            if (nextCell) {
-                let parent = nextCell;
-                for (;;) {
-                    let first = parent.firstChild;
-                    if (!first || first.nodeType != 1 || first.contentEditable == "false" ||
-                        /^(BR|IMG)$/.test(first.nodeName))
-                        break;
-                    parent = first;
-                }
-                parent.insertBefore(node, parent.firstChild);
-                if (focusNode == node)
-                    view.domSelection().collapse(node, focusOffset);
-            }
-            else {
-                node.parentNode.removeChild(node);
-            }
-        }
-    }
-}
-
 // Note that all referencing and parsing is done with the
 // start-of-operation selection and document, since that's the one
 // that the DOM represents. If any changes came in in the meantime,
@@ -12468,10 +12628,10 @@ function fixUpBadSafariComposition(view, addedNodes) {
 // readDOMChange.
 function parseBetween(view, from_, to_, addedNodes) {
     let { node: parent, fromOffset, toOffset, from, to } = view.docView.parseRange(from_, to_);
-    let domSel = view.domSelectionRange();
+    let domSel = view.domSel.range;
     let find;
     let anchor = domSel.anchorNode;
-    if (anchor && view.dom.contains(anchor.nodeType == 1 ? anchor : anchor.parentNode)) {
+    if (anchor && contains(view.dom, anchor)) {
         find = [{ node: anchor, offset: domSel.anchorOffset }];
         if (!selectionCollapsed(domSel))
             find.push({ node: domSel.focusNode, offset: domSel.focusOffset });
@@ -12535,16 +12695,16 @@ const ruleFromNode = (added) => (dom) => {
     return null;
 };
 const isInline = /^(a|abbr|acronym|b|bd[io]|big|br|button|cite|code|data(list)?|del|dfn|em|i|img|ins|kbd|label|map|mark|meter|output|q|ruby|s|samp|small|span|strong|su[bp]|time|u|tt|var)$/i;
-function readDOMChange(view, from, to, typeOver, addedNodes) {
+function readDOMChange(view, from, to, selChange, typeOver, addedNodes) {
     let compositionID = view.input.compositionPendingChanges || (view.composing ? view.input.compositionID : 0);
     view.input.compositionPendingChanges = 0;
     if (from < 0) {
         let origin = view.input.lastSelectionTime > Date.now() - 50 ? view.input.lastSelectionOrigin : null;
-        let newSel = selectionFromDOM(view, origin);
-        if (newSel && !view.state.selection.eq(newSel)) {
+        let newSel = selectionFromDOM(view, view.domSel.range, origin);
+        if (newSel && !view.state.selection.eq(newSel) && view.domSel.active) {
             if (chrome && android &&
                 view.input.lastKeyCode === 13 && Date.now() - 100 < view.input.lastKeyCodeTime &&
-                view.someProp("handleKeyDown", f => f(view, keyEvent(13, "Enter"))))
+                dispatchKey(view, "Enter"))
                 return;
             let tr = view.state.tr.setSelection(newSel);
             if (origin == "pointer")
@@ -12579,9 +12739,9 @@ function readDOMChange(view, from, to, typeOver, addedNodes) {
     if (change)
         view.input.domChangeCount++;
     if ((ios && view.input.lastIOSEnter > Date.now() - 225 || android) &&
-        addedNodes.some(n => n.nodeType == 1 && !isInline.test(n.nodeName)) &&
+        addedNodes.some(n => isElt(n) && !isInline.test(n.nodeName)) &&
         (!change || change.endA >= change.endB) &&
-        view.someProp("handleKeyDown", f => f(view, keyEvent(13, "Enter")))) {
+        dispatchKey(view, "Enter")) {
         view.input.lastIOSEnter = 0;
         return;
     }
@@ -12619,16 +12779,6 @@ function readDOMChange(view, from, to, typeOver, addedNodes) {
             change.endA = view.state.selection.to;
         }
     }
-    // IE11 will insert a non-breaking space _ahead_ of the space after
-    // the cursor space when adding a space before another space. When
-    // that happened, adjust the change to cover the space instead.
-    if (ie$1 && ie_version <= 11 && change.endB == change.start + 1 &&
-        change.endA == change.start && change.start > parse.from &&
-        parse.doc.textBetween(change.start - parse.from - 1, change.start - parse.from + 1) == " \u00a0") {
-        change.start--;
-        change.endA--;
-        change.endB--;
-    }
     let $from = parse.doc.resolveNoCache(change.start - parse.from);
     let $to = parse.doc.resolveNoCache(change.endB - parse.from);
     let $fromA = doc.resolve(change.start);
@@ -12637,19 +12787,18 @@ function readDOMChange(view, from, to, typeOver, addedNodes) {
     // as being an iOS enter press), just dispatch an Enter key instead.
     if (((ios && view.input.lastIOSEnter > Date.now() - 225 &&
         (!inlineChange || addedNodes.some(n => n.nodeName == "DIV" || n.nodeName == "P"))) ||
-        (!inlineChange && $from.pos < parse.doc.content.size &&
-            (!$from.sameParent($to) || !$from.parent.inlineContent) &&
-            $from.pos < $to.pos && !/\S/.test(parse.doc.textBetween($from.pos, $to.pos, "", "")))) &&
-        view.someProp("handleKeyDown", f => f(view, keyEvent(13, "Enter")))) {
+        (!inlineChange && looksLikeEnter(parse.doc, $from.pos, $to.pos))) &&
+        dispatchKey(view, "Enter")) {
         view.input.lastIOSEnter = 0;
         return;
     }
     // Same for backspace
     if (view.state.selection.anchor > change.start &&
-        looksLikeBackspace(doc, change.start, change.endA, $from, $to) &&
-        view.someProp("handleKeyDown", f => f(view, keyEvent(8, "Backspace")))) {
+        (inlineChange ? change.endA > change.start && change.endB == change.start
+            : looksLikeBlockJoin(doc, change.start, change.endA, $from, $to)) &&
+        dispatchKey(view, "Backspace")) {
         if (android && chrome)
-            view.domObserver.suppressSelectionUpdates(); // #820
+            view.domSel.suppressChanges();
         return;
     }
     // Chrome will occasionally, during composition, delete the
@@ -12669,9 +12818,7 @@ function readDOMChange(view, from, to, typeOver, addedNodes) {
         parse.sel && parse.sel.anchor == parse.sel.head && parse.sel.head == change.endA) {
         change.endB -= 2;
         $to = parse.doc.resolveNoCache(change.endB - parse.from);
-        setTimeout(() => {
-            view.someProp("handleKeyDown", function (f) { return f(view, keyEvent(13, "Enter")); });
-        }, 20);
+        setTimeout(() => dispatchKey(view, "Enter"), 20);
     }
     let chFrom = change.start, chTo = change.endA;
     let mkTr = (base) => {
@@ -12681,12 +12828,9 @@ function readDOMChange(view, from, to, typeOver, addedNodes) {
             // Chrome will sometimes, during composition, report the
             // selection in the wrong place. If it looks like that is
             // happening, don't update the selection.
-            // Edge just doesn't move the cursor forward when you start typing
-            // in an empty block or between br nodes.
             if (sel && !(chrome && view.composing && sel.empty &&
                 (change.start != change.endB || view.input.lastChromeDelete < Date.now() - 100) &&
-                (sel.head == chFrom || sel.head == tr.mapping.map(chTo) - 1) ||
-                ie$1 && sel.empty && sel.head == chFrom))
+                (sel.head == chFrom || sel.head == tr.mapping.map(chTo) - 1)))
                 tr.setSelection(sel);
         }
         if (compositionID)
@@ -12696,12 +12840,6 @@ function readDOMChange(view, from, to, typeOver, addedNodes) {
     let markChange;
     if (inlineChange) {
         if ($from.pos == $to.pos) { // Deletion
-            // IE11 sometimes weirdly moves the DOM selection around after
-            // backspacing out the first element in a textblock
-            if (ie$1 && ie_version <= 11 && $from.parentOffset == 0) {
-                view.domObserver.suppressSelectionUpdates();
-                setTimeout(() => selectionToDOM(view), 20);
-            }
             let tr = mkTr(view.state.tr.delete(chFrom, chTo));
             let marks = doc.resolve(change.start).marksAcross(doc.resolve(change.endA));
             if (marks)
@@ -12767,7 +12905,7 @@ function isMarkChange(cur, prev) {
     if (Fragment.from(updated).eq(cur))
         return { mark, type };
 }
-function looksLikeBackspace(old, start, end, $newStart, $newEnd) {
+function looksLikeBlockJoin(old, start, end, $newStart, $newEnd) {
     if ( // The content must have shrunk
     end - start <= $newEnd.pos - $newStart.pos ||
         // newEnd must point directly at or after the end of the block that newStart points into
@@ -12775,7 +12913,7 @@ function looksLikeBackspace(old, start, end, $newStart, $newEnd) {
         return false;
     let $start = old.resolve(start);
     // Handle the case where, rather than joining blocks, the change just removed an entire block
-    if (!$newStart.parent.isTextblock) {
+    if (!$newStart.parent.inlineContent) {
         let after = $start.nodeAfter;
         return after != null && end == start + after.nodeSize;
     }
@@ -12789,6 +12927,16 @@ function looksLikeBackspace(old, start, end, $newStart, $newEnd) {
         return false;
     // The fragments after the join point must match
     return $newStart.parent.content.cut($newStart.parentOffset).eq($next.parent.content);
+}
+function looksLikeEnter(content, from, to) {
+    let newTextlines = 0, newLeaves = 0;
+    content.nodesBetween(from, to, (node, pos) => {
+        if (node.isTextblock && pos >= from && pos < to)
+            newTextlines++;
+        else if (node.isText ? /\S/.test(node.text.slice(Math.max(0, from - pos), Math.min(node.nodeSize, to - pos))) : node.isLeaf)
+            newLeaves++;
+    });
+    return newLeaves == 0 && newTextlines == 1;
 }
 function skipClosingAndOpening($pos, fromEnd, mayOpen) {
     let depth = $pos.depth, end = fromEnd ? $pos.end() : $pos.pos;
@@ -12828,6 +12976,297 @@ function findDiff(a, b, pos, preferredPos, preferredSide) {
         endB = start;
     }
     return { start, endA, endB };
+}
+
+const observeOptions = {
+    childList: true,
+    characterData: true,
+    characterDataOldValue: true,
+    attributes: true,
+    attributeOldValue: true,
+    subtree: true
+};
+class DOMObserver {
+    constructor(view) {
+        this.view = view;
+        this.queue = [];
+        this.flushingSoon = -1;
+        this.suppressingSelectionUpdates = false;
+        this.lastChangedTextNode = null;
+        this.started = false;
+        this.observer = new window.MutationObserver(mutations => {
+            for (let i = 0; i < mutations.length; i++)
+                this.queue.push(mutations[i]);
+            if (safari && view.composing && mutations.some(m => m.type == "childList" && m.target.nodeName == "TR")) {
+                // Safari does weird stuff when finishing a composition in a
+                // table cell, which tends to involve inserting inappropriate
+                // nodes in the table row.
+                view.input.badSafariComposition = true;
+                this.flushSoon();
+            }
+            else {
+                this.flush();
+            }
+        });
+    }
+    flushSoon() {
+        if (this.flushingSoon < 0)
+            this.flushingSoon = window.setTimeout(() => { this.flushingSoon = -1; this.flush(); }, 20);
+    }
+    forceFlush(always = false) {
+        if (this.flushingSoon > -1) {
+            window.clearTimeout(this.flushingSoon);
+            this.flushingSoon = -1;
+            this.flush(true);
+        }
+        else if (always) {
+            this.flush(true);
+        }
+    }
+    start() {
+        this.observer.takeRecords();
+        this.observer.observe(this.view.dom, observeOptions);
+        this.started = true;
+    }
+    stop() {
+        let take = this.observer.takeRecords();
+        if (take.length) {
+            for (let i = 0; i < take.length; i++)
+                this.queue.push(take[i]);
+            window.setTimeout(() => this.flush(), 20);
+        }
+        this.observer.disconnect();
+        this.started = false;
+    }
+    stopped(f) {
+        if (!this.started)
+            return f();
+        this.stop();
+        try {
+            return f();
+        }
+        finally {
+            this.start();
+        }
+    }
+    ignoreSelectionChange(sel) {
+        if (!sel.focusNode)
+            return true;
+        let ancestors = new Set, container;
+        for (let scan = sel.focusNode; scan; scan = parentNode(scan))
+            ancestors.add(scan);
+        for (let scan = sel.anchorNode; scan; scan = parentNode(scan))
+            if (ancestors.has(scan)) {
+                container = scan;
+                break;
+            }
+        let desc = container && this.view.docView.nearestDesc(container);
+        if (desc && desc.ignoreMutation({
+            type: "selection",
+            target: isText(container) ? container.parentNode : container
+        })) {
+            this.view.domSel.ignore(sel);
+            return true;
+        }
+    }
+    pendingRecords() {
+        for (let mut of this.observer.takeRecords())
+            this.queue.push(mut);
+        return this.queue;
+    }
+    flush(readSel = true) {
+        let { view } = this;
+        if (!view.docView || this.flushingSoon > -1)
+            return;
+        let mutations = this.pendingRecords();
+        if (mutations.length)
+            this.queue = [];
+        if (readSel)
+            view.domSel.read();
+        let selChange = !view.domSel.suppress && !view.domSel.synced && !!hasFocusAndSelection(view) &&
+            !this.ignoreSelectionChange(view.domSel.range);
+        let from = -1, to = -1, typeOver = false, added = [];
+        if (view.editable) {
+            for (let i = 0; i < mutations.length; i++) {
+                let result = this.registerMutation(mutations[i], added);
+                if (result) {
+                    from = from < 0 ? result.from : Math.min(result.from, from);
+                    to = to < 0 ? result.to : Math.max(result.to, to);
+                    if (result.typeOver)
+                        typeOver = true;
+                }
+            }
+        }
+        if (added.some(n => n.nodeName == "BR") &&
+            (view.input.lastKeyCode == 8 || view.input.lastKeyCode == 46 ||
+                chrome && (view.composing || view.input.compositionEndedAt > Date.now() - 50) &&
+                    mutations.some(m => m.type == "childList" && m.removedNodes.length))) {
+            // Browsers sometimes insert a bogus break node if you
+            // backspace out the last bit of text before an inline-flex node (#1552)
+            for (let node of added)
+                if (node.nodeName == "BR" && node.parentNode) {
+                    let after = node.nextSibling;
+                    while (after && isElt(after)) {
+                        if (after.contentEditable == "false") {
+                            node.parentNode.removeChild(node);
+                            break;
+                        }
+                        after = after.firstChild;
+                    }
+                }
+        }
+        else if (gecko && added.length) {
+            let brs = added.filter(n => n.nodeName == "BR");
+            if (brs.length == 2) {
+                let [a, b] = brs;
+                if (a.parentNode && a.parentNode.parentNode == b.parentNode)
+                    b.remove();
+                else
+                    a.remove();
+            }
+            else {
+                let { focusNode } = view.domSel.range;
+                for (let br of brs) {
+                    let parent = br.parentNode;
+                    if (parent && parent.nodeName == "LI" && (!focusNode || blockParent(view, focusNode) != parent))
+                        br.remove();
+                }
+            }
+        }
+        let newSel = null;
+        // If it looks like the browser has reset the selection to the
+        // start of the document after focus, restore the selection from
+        // the state
+        if (from < 0 && selChange && view.domSel.active && view.input.lastFocus > Date.now() - 200 &&
+            view.input.lastTouch < Date.now() - 300 &&
+            selectionCollapsed(view.domSel.range) && (newSel = selectionFromDOM(view, view.domSel.range)) &&
+            newSel.eq(Selection.near(view.state.doc.resolve(0), 1))) {
+            view.input.lastFocus = 0;
+            view.domSel.sync();
+            view.scrollToSelection();
+        }
+        else if (from > -1 || selChange) {
+            if (from > -1)
+                checkCSS(view);
+            if (view.input.badSafariComposition) {
+                view.input.badSafariComposition = false;
+                fixUpBadSafariComposition(view, added);
+            }
+            readDOMChange(this.view, from, to, selChange, typeOver, added);
+            if (view.docView && view.docView.damage)
+                view.updateState(view.state);
+            else if (selChange)
+                view.domSel.sync();
+        }
+    }
+    registerMutation(mut, added) {
+        var _a;
+        // Ignore mutations inside nodes that were already noted as inserted
+        if (added.indexOf(mut.target) > -1)
+            return null;
+        let desc;
+        for (let scan = mut.target; scan; scan = scan.parentNode) {
+            if (desc = this.view.docView.getDesc(scan))
+                break;
+        }
+        if (mut.type == "attributes" &&
+            (desc == this.view.docView || mut.attributeName == "contenteditable" ||
+                // Firefox sometimes fires spurious events for null/empty styles
+                (mut.attributeName == "style" && !mut.oldValue && !mut.target.getAttribute("style"))))
+            return null;
+        if (!desc || desc.ignoreMutation(mut))
+            return null;
+        if (mut.type == "childList") {
+            for (let i = 0; i < mut.addedNodes.length; i++) {
+                let node = mut.addedNodes[i];
+                added.push(node);
+                if (isText(node))
+                    this.lastChangedTextNode = node;
+            }
+            if (desc.contentDOM && desc.contentDOM != desc.dom && !desc.contentDOM.contains(mut.target)) {
+                desc.markDamage(4 /* Damage.Structure */);
+                return { from: desc.posBefore, to: desc.posAfter };
+            }
+            let prev = mut.previousSibling, next = mut.nextSibling;
+            let fromOffset = prev && prev.parentNode == mut.target
+                ? domIndex(prev) + 1 : 0;
+            let from = desc.localPosFromDOM(mut.target, fromOffset, -1);
+            let toOffset = next && next.parentNode == mut.target
+                ? domIndex(next) : mut.target.childNodes.length;
+            let to = desc.localPosFromDOM(mut.target, toOffset, 1);
+            desc.markDamage(((_a = desc.contentDOM) === null || _a === void 0 ? void 0 : _a.contains(mut.target)) ? 2 /* Damage.ChildList */ : 4 /* Damage.Structure */);
+            return { from, to };
+        }
+        else if (mut.type == "attributes") {
+            desc.markDamage(4 /* Damage.Structure */);
+            return { from: desc.posAtStart - desc.border, to: desc.posAtEnd + desc.border };
+        }
+        else { // "characterData"
+            this.lastChangedTextNode = mut.target;
+            desc.markDamage(desc instanceof TextViewDesc && mut.target == desc.nodeDOM ? 8 /* Damage.Text */ : 4 /* Damage.Structure */);
+            return {
+                from: desc.posAtStart,
+                to: desc.posAtEnd,
+                // An event was generated for a text change that didn't change
+                // any text. Mark the dom change to fall back to assuming the
+                // selection was typed over with an identical value if it can't
+                // find another change.
+                typeOver: mut.target.nodeValue == mut.oldValue
+            };
+        }
+    }
+}
+let cssChecked = new WeakMap();
+let cssCheckWarned = false;
+function checkCSS(view) {
+    if (cssChecked.has(view))
+        return;
+    cssChecked.set(view, null);
+    if (['normal', 'nowrap', 'pre-line'].indexOf(getComputedStyle(view.dom).whiteSpace) !== -1) {
+        view.requiresGeckoHackNode = gecko;
+        if (cssCheckWarned)
+            return;
+        console["warn"]("ProseMirror expects the CSS white-space property to be set, preferably to 'pre-wrap'. It is recommended to load style/prosemirror.css from the prosemirror-view package.");
+        cssCheckWarned = true;
+    }
+}
+function blockParent(view, node) {
+    for (let p = node.parentNode; p && p != view.dom; p = p.parentNode) {
+        let desc = view.docView.nearestDesc(p, true);
+        if (desc && desc.node.isBlock)
+            return p;
+    }
+    return null;
+}
+// Kludge for a Safari bug where, on ending a composition in an
+// otherwise empty table cell, it randomly moves the composed text
+// into the table row around that cell, greatly confusing everything
+// (#188).
+function fixUpBadSafariComposition(view, addedNodes) {
+    var _a;
+    let { focusNode, focusOffset } = view.domSel.range;
+    for (let node of addedNodes) {
+        if (((_a = node.parentNode) === null || _a === void 0 ? void 0 : _a.nodeName) == "TR") {
+            let nextCell = node.nextSibling;
+            while (nextCell && (nextCell.nodeName != "TD" && nextCell.nodeName != "TH"))
+                nextCell = nextCell.nextSibling;
+            if (nextCell) {
+                let parent = nextCell;
+                for (;;) {
+                    let first = parent.firstChild;
+                    if (!first || !isElt(first) || first.contentEditable == "false" || /^(BR|IMG)$/.test(first.nodeName))
+                        break;
+                    parent = first;
+                }
+                parent.insertBefore(node, parent.firstChild);
+                if (focusNode == node)
+                    view.domSelection().collapse(node, focusOffset);
+            }
+            else {
+                node.parentNode.removeChild(node);
+            }
+        }
+    }
 }
 
 /**
@@ -12910,8 +13349,10 @@ class EditorView {
         updateCursorWrapper(this);
         this.nodeViews = buildNodeViews(this);
         this.docView = docViewDesc(this.state.doc, computeDocDeco(this), viewDecorations(this), this.dom, this);
-        this.domObserver = new DOMObserver(this, (from, to, typeOver, added) => readDOMChange(this, from, to, typeOver, added));
+        this.domObserver = new DOMObserver(this);
+        this.domSel = new DOMSelState(this);
         this.domObserver.start();
+        this.domSel.read();
         initInput(this);
         this.updatePluginViews();
     }
@@ -12997,50 +13438,35 @@ class EditorView {
         let scroll = prev.plugins != state.plugins && !prev.doc.eq(state.doc) ? "reset"
             : state.scrollToSelection > prev.scrollToSelection ? "to selection" : "preserve";
         let updateDoc = redraw || !this.docView.matchesNode(state.doc, outerDeco, innerDeco);
-        if (updateDoc || !state.selection.eq(prev.selection))
+        if (updateDoc || !state.selection.eq(prev.selection) || !this.domSel.synced && this.domSel.active)
             updateSel = true;
         let oldScrollPos = scroll == "preserve" && updateSel && this.dom.style.overflowAnchor == null && storeScrollPos(this);
-        if (updateSel) {
-            this.domObserver.stop();
-            // Work around an issue in Chrome, IE, and Edge where changing
-            // the DOM around an active selection puts it into a broken
-            // state where the thing the user sees differs from the
-            // selection reported by the Selection object (#710, #973,
-            // #1011, #1013, #1035).
-            let forceSelUpdate = updateDoc && (ie$1 || chrome) && !this.composing &&
-                !prev.selection.empty && !state.selection.empty && selectionContextChanged(prev.selection, state.selection);
-            if (updateDoc) {
-                // If the node that the selection points into is written to,
-                // Chrome sometimes starts misreporting the selection, so this
-                // tracks that and forces a selection reset when our update
-                // did write to the node.
-                let chromeKludge = chrome ? (this.trackWrites = this.domSelectionRange().focusNode) : null;
-                if (this.composing)
-                    this.input.compositionNode = findCompositionNode(this);
-                if (redraw || !this.docView.update(state.doc, outerDeco, innerDeco, this)) {
-                    this.docView.updateOuterDeco(outerDeco);
-                    this.docView.destroy();
-                    this.docView = docViewDesc(state.doc, outerDeco, innerDeco, this.dom, this);
+        if (updateSel)
+            this.domObserver.stopped(() => {
+                // Work around an issue in Chrome where changing the DOM around
+                // an active selection puts it into a broken state where the
+                // thing the user sees differs from the selection reported by
+                // the Selection object (#710, #973, #1011, #1013, #1035).
+                let forceSelUpdate = updateDoc && chrome && !this.composing &&
+                    !prev.selection.empty && !state.selection.empty && selectionContextChanged(prev.selection, state.selection);
+                if (updateDoc) {
+                    // If the node that the selection points into is written to,
+                    // Chrome sometimes starts misreporting the selection, so this
+                    // tracks that and forces a selection reset when our update
+                    // did write to the node.
+                    let chromeKludge = chrome ? (this.trackWrites = this.domSel.range.focusNode) : null;
+                    if (this.composing)
+                        this.input.compositionNode = findCompositionNode(this);
+                    if (redraw || !this.docView.update(state.doc, outerDeco, innerDeco, this, -1)) {
+                        let prevOuter = this.docView.outerDeco;
+                        this.docView.destroy();
+                        this.docView = docViewDesc(state.doc, outerDeco, innerDeco, this.dom, this, prevOuter);
+                    }
+                    if (chromeKludge && (!this.trackWrites || !this.dom.contains(this.trackWrites)))
+                        forceSelUpdate = true;
                 }
-                if (chromeKludge && (!this.trackWrites || !this.dom.contains(this.trackWrites)))
-                    forceSelUpdate = true;
-            }
-            // Work around for an issue where an update arriving right between
-            // a DOM selection change and the "selectionchange" event for it
-            // can cause a spurious DOM selection update, disrupting mouse
-            // drag selection.
-            let mouseDown = this.input.mouseDown;
-            if (forceSelUpdate ||
-                !(mouseDown && this.domObserver.currentSelection.eq(this.domSelectionRange()) &&
-                    anchorInRightPlace(this) && mouseDown.delaySelUpdate())) {
-                selectionToDOM(this, forceSelUpdate);
-            }
-            else {
-                syncNodeSelection(this, state.selection);
-                this.domObserver.setCurSelection();
-            }
-            this.domObserver.start();
-        }
+                this.domSel.sync(forceSelUpdate);
+            });
         this.updatePluginViews(prev);
         if (((_a = this.dragging) === null || _a === void 0 ? void 0 : _a.node) && !prev.doc.eq(state.doc))
             this.updateDraggedNode(this.dragging, prev);
@@ -13058,12 +13484,12 @@ class EditorView {
     @internal
     */
     scrollToSelection() {
-        let startDOM = this.domSelectionRange().focusNode;
-        if (!startDOM || !this.dom.contains(startDOM.nodeType == 1 ? startDOM : startDOM.parentNode)) ;
+        let startDOM = this.domSel.range.focusNode;
+        if (!startDOM || !this.domSel.active) ;
         else if (this.someProp("handleScrollToSelection", f => f(this))) ;
         else if (this.state.selection instanceof NodeSelection) {
             let target = this.docView.domAfterPos(this.state.selection.from);
-            if (target.nodeType == 1)
+            if (isElt(target))
                 scrollRectIntoView(this, target.getBoundingClientRect(), startDOM);
         }
         else {
@@ -13133,35 +13559,15 @@ class EditorView {
     Query whether the view has focus.
     */
     hasFocus() {
-        // Work around IE not handling focus correctly if resize handles are shown.
-        // If the cursor is inside an element with resize handles, activeElement
-        // will be that element instead of this.dom.
-        if (ie$1) {
-            // If activeElement is within this.dom, and there are no other elements
-            // setting `contenteditable` to false in between, treat it as focused.
-            let node = this.root.activeElement;
-            if (node == this.dom)
-                return true;
-            if (!node || !this.dom.contains(node))
-                return false;
-            while (node && this.dom != node && this.dom.contains(node)) {
-                if (node.contentEditable == 'false')
-                    return false;
-                node = node.parentElement;
-            }
-            return true;
-        }
         return this.root.activeElement == this.dom;
     }
     /**
     Focus the editor.
     */
     focus() {
-        this.domObserver.stop();
         if (this.editable)
             focusPreventScroll(this.dom);
-        selectionToDOM(this);
-        this.domObserver.start();
+        this.domSel.sync();
     }
     /**
     Get the document root in which the editor exists. This will
@@ -13170,8 +13576,11 @@ class EditorView {
     root if the editor is inside one.
     */
     get root() {
+        let connected = this.dom.isConnected !== false;
+        if (!connected)
+            this._root = null;
         let cached = this._root;
-        if (cached == null)
+        if (cached == null && connected)
             for (let search = this.dom.parentNode; search; search = search.parentNode) {
                 if (search.nodeType == 9 || (search.nodeType == 11 && search.host)) {
                     if (!search.getSelection)
@@ -13297,10 +13706,11 @@ class EditorView {
     destroy() {
         if (!this.docView)
             return;
-        destroyInput(this);
+        destroyInput(this); // disconnects this.domObserver
+        this.domSel.destroy();
         this.destroyPluginViews();
         if (this.mounted) {
-            this.docView.update(this.state.doc, [], viewDecorations(this), this);
+            this.docView.update(this.state.doc, [], viewDecorations(this), this, -1);
             this.dom.textContent = "";
         }
         else if (this.dom.parentNode) {
@@ -13323,16 +13733,6 @@ class EditorView {
     */
     dispatchEvent(event) {
         return dispatchEvent(this, event);
-    }
-    /**
-    @internal
-    */
-    domSelectionRange() {
-        let sel = this.domSelection();
-        if (!sel)
-            return { focusNode: null, focusOffset: 0, anchorNode: null, anchorOffset: 0 };
-        return safari && this.root.nodeType === 11 &&
-            deepActiveElement(this.dom.ownerDocument) == this.dom && safariShadowSelectionRange(this, sel) || sel;
     }
     /**
     @internal
@@ -14991,7 +15391,7 @@ function doWrapInList(tr, range, wrappers, joinBefore, listType) {
     let splitDepth = wrappers.length - found;
     let splitPos = range.start + wrappers.length - (joinBefore ? 2 : 0), parent = range.parent;
     for (let i = range.startIndex, e = range.endIndex, first = true; i < e; i++, first = false) {
-        if (!first && canSplit(tr.doc, splitPos, splitDepth)) {
+        if (!first && splitDepth && canSplit(tr.doc, splitPos, splitDepth)) {
             tr.split(splitPos, splitDepth);
             splitPos += 2 * splitDepth;
         }
@@ -14999,9 +15399,14 @@ function doWrapInList(tr, range, wrappers, joinBefore, listType) {
     }
     return tr;
 }
+function isItem(itemType, type) {
+    return itemType instanceof NodeType$1 ? type == itemType : itemType.indexOf(type) > -1;
+}
 /**
 Build a command that splits a non-empty textblock at the top level
-of a list item by also splitting that list item.
+of a list item by also splitting that list item. `itemType` may be
+an array, when there are multiple node types that act as list
+items. The new item gets the same type as the item that was split.
 */
 function splitListItem(itemType, itemAttrs) {
     return function (state, dispatch) {
@@ -15009,13 +15414,13 @@ function splitListItem(itemType, itemAttrs) {
         if ((node && node.isBlock) || $from.depth < 2 || !$from.sameParent($to))
             return false;
         let grandParent = $from.node(-1);
-        if (grandParent.type != itemType)
+        if (!isItem(itemType, grandParent.type))
             return false;
         if ($from.parent.content.size == 0 && $from.node(-1).childCount == $from.indexAfter(-1)) {
             // In an empty block. If this is a nested list, the wrapping
             // list item should be split. Otherwise, bail out and let next
             // command handle lifting.
-            if ($from.depth == 3 || $from.node(-3).type != itemType ||
+            if ($from.depth == 3 || !isItem(itemType, $from.node(-3).type) ||
                 $from.index(-2) != $from.node(-2).childCount - 1)
                 return false;
             if (dispatch) {
@@ -15028,7 +15433,7 @@ function splitListItem(itemType, itemAttrs) {
                 let depthAfter = $from.indexAfter(-1) < $from.node(-2).childCount ? 1
                     : $from.indexAfter(-2) < $from.node(-3).childCount ? 2 : 3;
                 // Add a second list item with an empty default start node
-                wrap = wrap.append(Fragment.from(itemType.createAndFill()));
+                wrap = wrap.append(Fragment.from($from.node(-3).type.createAndFill()));
                 let start = $from.before($from.depth - (depthBefore - 1));
                 let tr = state.tr.replace(start, $from.after(-depthAfter), new Slice(wrap, 4 - depthBefore, 0));
                 let sel = -1;
@@ -15046,7 +15451,10 @@ function splitListItem(itemType, itemAttrs) {
         }
         let nextType = $to.pos == $from.end() ? grandParent.contentMatchAt(0).defaultType : null;
         let tr = state.tr.delete($from.pos, $to.pos);
-        let types = nextType ? [null, { type: nextType }] : undefined;
+        let types = nextType || itemAttrs ? [
+            null,
+            nextType ? { type: nextType } : null
+        ] : undefined;
         if (!canSplit(tr.doc, $from.pos, 2, types))
             return false;
         if (dispatch)
@@ -15056,24 +15464,25 @@ function splitListItem(itemType, itemAttrs) {
 }
 /**
 Create a command to lift the list item around the selection up into
-a wrapping list.
+a wrapping list. `itemType` may be an array of list item types.
 */
 function liftListItem(itemType) {
     return function (state, dispatch) {
         let { $from, $to } = state.selection;
-        let range = $from.blockRange($to, node => node.childCount > 0 && node.firstChild.type == itemType);
+        let range = $from.blockRange($to, node => node.childCount > 0 && isItem(itemType, node.firstChild.type));
         if (!range)
             return false;
         if (!dispatch)
             return true;
-        if ($from.node(range.depth - 1).type == itemType) // Inside a parent list
-            return liftToOuterList(state, dispatch, itemType, range);
+        if (isItem(itemType, $from.node(range.depth - 1).type)) // Inside a parent list
+            return liftToOuterList(state, dispatch, range);
         else // Outer list node
             return liftOutOfList(state, dispatch, range);
     };
 }
-function liftToOuterList(state, dispatch, itemType, range) {
+function liftToOuterList(state, dispatch, range) {
     let tr = state.tr, end = range.end, endOfList = range.$to.end(range.depth);
+    let itemType = range.parent.child(range.endIndex - 1).type;
     if (end < endOfList) {
         // There are siblings after the lifted items, which must become
         // children of the last item
@@ -15563,7 +15972,7 @@ function textblockAt(node, side, only = false) {
     for (let scan = node; scan; scan = (side == "start" ? scan.firstChild : scan.lastChild)) {
         if (scan.isTextblock)
             return true;
-        if (only && scan.childCount != 1)
+        if (scan.type.spec.isolating || only && scan.childCount != 1)
             return false;
     }
     return false;
@@ -16389,7 +16798,8 @@ class Branch {
     rebased(rebasedTransform, rebasedCount) {
         if (!this.eventCount)
             return this;
-        let rebasedItems = [], start = Math.max(0, this.items.length - rebasedCount);
+        rebasedCount = Math.min(this.items.length, rebasedCount);
+        let rebasedItems = [], start = this.items.length - rebasedCount;
         let mapping = rebasedTransform.mapping;
         let newUntil = rebasedTransform.steps.length;
         let eventCount = this.eventCount;
@@ -16507,12 +16917,13 @@ class Item {
 // state. Will be stored in the plugin state when the history plugin
 // is active.
 class HistoryState {
-    constructor(done, undone, prevRanges, prevTime, prevComposition) {
+    constructor(done, undone, prevRanges, prevTime, prevComposition, selectionMoved) {
         this.done = done;
         this.undone = undone;
         this.prevRanges = prevRanges;
         this.prevTime = prevTime;
         this.prevComposition = prevComposition;
+        this.selectionMoved = selectionMoved;
     }
 }
 const DEPTH_OVERFLOW = 20;
@@ -16522,16 +16933,17 @@ function applyTransaction(history, state, tr, options) {
     if (historyTr)
         return historyTr.historyState;
     if (tr.getMeta(closeHistoryKey))
-        history = new HistoryState(history.done, history.undone, null, 0, -1);
+        history = new HistoryState(history.done, history.undone, null, 0, -1, history.selectionMoved);
     let appended = tr.getMeta("appendedTransaction");
     if (tr.steps.length == 0) {
-        return history;
+        return history.selectionMoved || !tr.selectionSet ? history
+            : new HistoryState(history.done, history.undone, history.prevRanges, history.prevTime, history.prevComposition, true);
     }
     else if (appended && appended.getMeta(historyKey)) {
         if (appended.getMeta(historyKey).redo)
-            return new HistoryState(history.done.addTransform(tr, undefined, options, mustPreserveItems(state)), history.undone, rangesFor(tr.mapping.maps), history.prevTime, history.prevComposition);
+            return new HistoryState(history.done.addTransform(tr, undefined, options, mustPreserveItems(state)), history.undone, rangesFor(tr.mapping.maps), history.prevTime, history.prevComposition, history.selectionMoved);
         else
-            return new HistoryState(history.done, history.undone.addTransform(tr, undefined, options, mustPreserveItems(state)), null, history.prevTime, history.prevComposition);
+            return new HistoryState(history.done, history.undone.addTransform(tr, undefined, options, mustPreserveItems(state)), null, history.prevTime, history.prevComposition, history.selectionMoved);
     }
     else if (tr.getMeta("addToHistory") !== false && !(appended && appended.getMeta("addToHistory") === false)) {
         // Group transforms that occur in quick succession into one event.
@@ -16540,15 +16952,16 @@ function applyTransaction(history, state, tr, options) {
             (!appended && history.prevComposition != composition &&
                 (history.prevTime < (tr.time || 0) - options.newGroupDelay || !isAdjacentTo(tr, history.prevRanges)));
         let prevRanges = appended ? mapRanges(history.prevRanges, tr.mapping) : rangesFor(tr.mapping.maps);
-        return new HistoryState(history.done.addTransform(tr, newGroup ? state.selection.getBookmark() : undefined, options, mustPreserveItems(state)), Branch.empty, prevRanges, tr.time, composition == null ? history.prevComposition : composition);
+        let done = history.done.addTransform(tr, newGroup ? state.selection.getBookmark() : undefined, options, mustPreserveItems(state));
+        return new HistoryState(done, Branch.empty, prevRanges, tr.time, composition == null ? history.prevComposition : composition, false);
     }
     else if (rebased = tr.getMeta("rebased")) {
         // Used by the collab module to tell the history that some of its
         // content has been rebased.
-        return new HistoryState(history.done.rebased(tr, rebased), history.undone.rebased(tr, rebased), mapRanges(history.prevRanges, tr.mapping), history.prevTime, history.prevComposition);
+        return new HistoryState(history.done.rebased(tr, rebased), history.undone.rebased(tr, rebased), mapRanges(history.prevRanges, tr.mapping), history.prevTime, history.prevComposition, history.selectionMoved);
     }
     else {
-        return new HistoryState(history.done.addMaps(tr.mapping.maps), history.undone.addMaps(tr.mapping.maps), mapRanges(history.prevRanges, tr.mapping), history.prevTime, history.prevComposition);
+        return new HistoryState(history.done.addMaps(tr.mapping.maps), history.undone.addMaps(tr.mapping.maps), mapRanges(history.prevRanges, tr.mapping), history.prevTime, history.prevComposition, history.selectionMoved);
     }
 }
 function isAdjacentTo(transform, prevRanges) {
@@ -16581,6 +16994,22 @@ function mapRanges(ranges, mapping) {
     }
     return result;
 }
+// Get a selection (valid in state.doc) at the end of the first change
+// that we can determine a position for. Fall back to state.selection.
+function selectionFromChanges(state, tr) {
+    for (let i = 0; i < tr.steps.length; i++) {
+        let map = tr.mapping.maps[i], pos = -1;
+        map.forEach((_start, end) => pos = end);
+        if (pos < 0) {
+            let step = tr.steps[i];
+            if (step instanceof AddMarkStep || step instanceof RemoveMarkStep)
+                pos = step.to;
+        }
+        if (pos > -1)
+            return Selection.near(state.doc.resolve(pos));
+    }
+    return state.selection;
+}
 // Apply the latest event from one branch to the document and shift the event
 // onto the other branch.
 function histTransaction(history, state, redo) {
@@ -16590,8 +17019,8 @@ function histTransaction(history, state, redo) {
     if (!pop)
         return null;
     let selection = pop.selection.resolve(pop.transform.doc);
-    let added = (redo ? history.done : history.undone).addTransform(pop.transform, state.selection.getBookmark(), histOptions, preserveItems);
-    let newHist = new HistoryState(redo ? added : pop.remaining, redo ? pop.remaining : added, null, 0, -1);
+    let added = (redo ? history.done : history.undone).addTransform(pop.transform, (history.selectionMoved ? selectionFromChanges(state, pop.transform) : state.selection).getBookmark(), histOptions, preserveItems);
+    let newHist = new HistoryState(redo ? added : pop.remaining, redo ? pop.remaining : added, null, 0, -1, true);
     return pop.transform.setSelection(selection).setMeta(historyKey, { redo, historyState: newHist });
 }
 let cachedPreserveItems = false, cachedPreserveItemsPlugins = null;
@@ -16638,7 +17067,7 @@ function history(config = {}) {
         key: historyKey,
         state: {
             init() {
-                return new HistoryState(Branch.empty, Branch.empty, null, 0, -1);
+                return new HistoryState(Branch.empty, Branch.empty, null, 0, -1, false);
             },
             apply(tr, hist, state) {
                 return applyTransaction(hist, state, tr, config);
@@ -16800,7 +17229,7 @@ function getDefaultExportFromCjs (x) {
 	return x && x.__esModule && Object.prototype.hasOwnProperty.call(x, 'default') ? x['default'] : x;
 }
 
-/* eslint-disable no-multi-assign */
+/** @typedef {import('highlight.js').CallbackResponse} CallbackResponse */
 
 var core;
 var hasRequiredCore;
@@ -16808,40 +17237,6 @@ var hasRequiredCore;
 function requireCore () {
 	if (hasRequiredCore) return core;
 	hasRequiredCore = 1;
-	function deepFreeze(obj) {
-	  if (obj instanceof Map) {
-	    obj.clear =
-	      obj.delete =
-	      obj.set =
-	        function () {
-	          throw new Error('map is read-only');
-	        };
-	  } else if (obj instanceof Set) {
-	    obj.add =
-	      obj.clear =
-	      obj.delete =
-	        function () {
-	          throw new Error('set is read-only');
-	        };
-	  }
-
-	  // Freeze self
-	  Object.freeze(obj);
-
-	  Object.getOwnPropertyNames(obj).forEach((name) => {
-	    const prop = obj[name];
-	    const type = typeof prop;
-
-	    // Freeze prop if it is an object or function and also not already frozen
-	    if ((type === 'object' || type === 'function') && !Object.isFrozen(prop)) {
-	      deepFreeze(prop);
-	    }
-	  });
-
-	  return obj;
-	}
-
-	/** @typedef {import('highlight.js').CallbackResponse} CallbackResponse */
 	/** @typedef {import('highlight.js').CompiledMode} CompiledMode */
 	/** @implements CallbackResponse */
 
@@ -16896,6 +17291,23 @@ function requireCore () {
 	    }
 	  });
 	  return /** @type {T} */ (result);
+	}
+
+	/**
+	 * @template T
+	 * @param {T} obj
+	 * @returns {T}
+	 */
+	function deepFreeze(obj) {
+	  if (obj === null || typeof obj !== "object" || Object.isFrozen(obj)) {
+	    return obj;
+	  }
+	  Object.freeze(obj);
+	  for (const name of Object.getOwnPropertyNames(obj)) {
+	    // @ts-ignore
+	    deepFreeze(obj[name]);
+	  }
+	  return obj;
 	}
 
 	/**
@@ -18361,7 +18773,7 @@ function requireCore () {
 	  return mode;
 	}
 
-	var version = "11.12.0";
+	var version = "11.13.0";
 
 	class HTMLInjectionError extends Error {
 	  constructor(reason, html) {
@@ -18395,6 +18807,7 @@ function requireCore () {
 	@typedef {import('highlight.js/private').EnhancedMatch} EnhancedMatch
 	@typedef {import('highlight.js/private').AnnotatedError} AnnotatedError
 	@typedef {import('highlight.js').AutoHighlightResult} AutoHighlightResult
+	@typedef {import('highlight.js').HighlightAllOptions} HighlightAllOptions
 	@typedef {import('highlight.js').HighlightOptions} HighlightOptions
 	@typedef {import('highlight.js').HighlightResult} HighlightResult
 	*/
@@ -18493,7 +18906,7 @@ function requireCore () {
 	   * @property {number} relevance - the relevance score
 	   * @property {string} value - the highlighted HTML code
 	   * @property {string} code - the original raw code
-	   * @property {CompiledMode} top - top of the current mode stack
+	   * @property {CompiledMode[]} top - mode stack (continuation)
 	   * @property {boolean} illegal - indicates whether any illegal matches were found
 	  */
 	  function highlight(codeOrLanguageName, optionsOrCode, ignoreIllegals) {
@@ -18543,9 +18956,9 @@ function requireCore () {
 	   * @param {string} languageName - the language to use for highlighting
 	   * @param {string} codeToHighlight - the code to highlight
 	   * @param {boolean?} [ignoreIllegals] - whether to ignore illegal matches, default is to bail
-	   * @param {CompiledMode?} [continuation] - current continuation mode, if any
-	   * @returns {HighlightResult} - result of the highlight operation
-	  */
+	    * @param {CompiledMode[]?} [continuation] - mode stack to resume, if any
+	    * @returns {HighlightResult} - result of the highlight operation
+	   */
 	  function _highlight(languageName, codeToHighlight, ignoreIllegals, continuation) {
 	    const keywordHits = Object.create(null);
 
@@ -18610,7 +19023,7 @@ function requireCore () {
 	          return;
 	        }
 	        result = _highlight(top.subLanguage, modeBuffer, true, continuations[top.subLanguage]);
-	        continuations[top.subLanguage] = /** @type {CompiledMode} */ (result._top);
+	        continuations[top.subLanguage] = /** @type {CompiledMode[]} */ (result._top);
 	      } else {
 	        result = highlightAuto(modeBuffer, top.subLanguage.length ? top.subLanguage : null);
 	      }
@@ -18688,17 +19101,19 @@ function requireCore () {
 	        }
 	      }
 
-	      top = Object.create(mode, { parent: { value: top } });
+	      modeStack.push(mode);
+	      top = mode;
 	      return top;
 	    }
 
 	    /**
-	     * @param {CompiledMode } mode - the mode to potentially end
+	     * @param {number} stackIndex - index in modeStack of the mode to potentially end
 	     * @param {RegExpMatchArray} match - the latest match
 	     * @param {string} matchPlusRemainder - match plus remainder of content
-	     * @returns {CompiledMode | void} - the next mode, or if void continue on in current mode
+	     * @returns {number | null} - stack index of mode to close through, or null to continue
 	     */
-	    function endOfMode(mode, match, matchPlusRemainder) {
+	    function endOfMode(stackIndex, match, matchPlusRemainder) {
+	      const mode = modeStack[stackIndex];
 	      let matched = startsWith(mode.endRe, matchPlusRemainder);
 
 	      if (matched) {
@@ -18709,17 +19124,18 @@ function requireCore () {
 	        }
 
 	        if (matched) {
-	          while (mode.endsParent && mode.parent) {
-	            mode = mode.parent;
+	          while (modeStack[stackIndex].endsParent && stackIndex > 0) {
+	            stackIndex--;
 	          }
-	          return mode;
+	          return stackIndex;
 	        }
 	      }
 	      // even if on:end fires an `ignore` it's still possible
 	      // that we might trigger the end node because of a parent mode
-	      if (mode.endsWithParent) {
-	        return endOfMode(mode.parent, match, matchPlusRemainder);
+	      if (mode.endsWithParent && stackIndex > 0) {
+	        return endOfMode(stackIndex - 1, match, matchPlusRemainder);
 	      }
+	      return null;
 	    }
 
 	    /**
@@ -18784,9 +19200,10 @@ function requireCore () {
 	      const lexeme = match[0];
 	      const matchPlusRemainder = codeToHighlight.substring(match.index);
 
-	      const endMode = endOfMode(top, match, matchPlusRemainder);
-	      if (!endMode) { return NO_MATCH; }
+	      const endIndex = endOfMode(modeStack.length - 1, match, matchPlusRemainder);
+	      if (endIndex === null) { return NO_MATCH; }
 
+	      const endMode = modeStack[endIndex];
 	      const origin = top;
 	      if (top.endScope && top.endScope._wrap) {
 	        processBuffer();
@@ -18805,15 +19222,17 @@ function requireCore () {
 	          modeBuffer = lexeme;
 	        }
 	      }
-	      do {
+	      // pop through endMode (leave its parent on top)
+	      while (modeStack.length > endIndex) {
 	        if (top.scope) {
 	          emitter.closeNode();
 	        }
 	        if (!top.skip && !top.subLanguage) {
 	          relevance += top.relevance;
 	        }
-	        top = top.parent;
-	      } while (top !== endMode.parent);
+	        modeStack.pop();
+	        top = modeStack[modeStack.length - 1];
+	      }
 	      if (endMode.starts) {
 	        startNewMode(endMode.starts, match);
 	      }
@@ -18821,13 +19240,13 @@ function requireCore () {
 	    }
 
 	    function processContinuations() {
-	      const list = [];
-	      for (let current = top; current !== language; current = current.parent) {
-	        if (current.scope) {
-	          list.unshift(current.scope);
+	      // reopen scopes for modes above the language root (index 0)
+	      for (let i = 1; i < modeStack.length; i++) {
+	        const scope = modeStack[i].scope;
+	        if (scope) {
+	          emitter.openNode(scope);
 	        }
 	      }
-	      list.forEach(item => emitter.openNode(item));
 	    }
 
 	    /** @type {{type?: MatchType, index?: number, rule?: Mode}}} */
@@ -18924,9 +19343,11 @@ function requireCore () {
 
 	    const md = compileLanguage(language);
 	    let result = '';
+	    /** @type {CompiledMode[]} */
+	    const modeStack = continuation ? continuation.slice() : [md];
 	    /** @type {CompiledMode} */
-	    let top = continuation || md;
-	    /** @type Record<string,CompiledMode> */
+	    let top = modeStack[modeStack.length - 1];
+	    /** @type Record<string,CompiledMode[]> */
 	    const continuations = {}; // keep continuations for sub-languages
 	    const emitter = new options.__emitter(options);
 	    processContinuations();
@@ -18974,7 +19395,7 @@ function requireCore () {
 	        relevance,
 	        illegal: false,
 	        _emitter: emitter,
-	        _top: top
+	        _top: modeStack
 	      };
 	    } catch (err) {
 	      if (err.message && err.message.includes('Illegal')) {
@@ -19000,7 +19421,7 @@ function requireCore () {
 	          relevance: 0,
 	          errorRaised: err,
 	          _emitter: emitter,
-	          _top: top
+	          _top: modeStack
 	        };
 	      } else {
 	        throw err;
@@ -19020,7 +19441,7 @@ function requireCore () {
 	      value: escape(code),
 	      illegal: false,
 	      relevance: 0,
-	      _top: PLAINTEXT_LANGUAGE,
+	      _top: [PLAINTEXT_LANGUAGE],
 	      _emitter: new options.__emitter(options)
 	    };
 	    result._emitter.addText(code);
@@ -19182,16 +19603,20 @@ function requireCore () {
 	  let wantsHighlight = false;
 
 	  /**
-	   * auto-highlights all pre>code elements on the page
+	   * auto-highlights all pre>code elements on the page (or within a given root)
+	   *
+	   * @param {HighlightAllOptions} [userOptions]
 	   */
-	  function highlightAll() {
+	  function highlightAll(userOptions) {
+	    const root = (userOptions && userOptions.root) || document;
+
 	    function boot() {
 	      // if a highlight was requested before DOM was loaded, do now
-	      highlightAll();
+	      highlightAll(userOptions);
 	    }
 
 	    // if we are called too early in the loading process
-	    if (document.readyState === "loading") {
+	    if (root === document && document.readyState === "loading") {
 	      // make sure the event listener is only added once
 	      if (!wantsHighlight) {
 	        window.addEventListener('DOMContentLoaded', boot, false);
@@ -19200,7 +19625,7 @@ function requireCore () {
 	      return;
 	    }
 
-	    const blocks = document.querySelectorAll(options.cssSelector);
+	    const blocks = root.querySelectorAll(options.cssSelector);
 	    blocks.forEach(highlightElement);
 	  }
 
@@ -19701,17 +20126,26 @@ function requireBash () {
 	    end: /\)/,
 	    contains: [ hljs.BACKSLASH_ESCAPE ]
 	  };
-	  const COMMENT = hljs.inherit(
-	    hljs.COMMENT(),
-	    {
-	      match: [
-	        /(^|\s)/,
-	        /#.*$/
-	      ],
-	      scope: {
-	        2: 'comment'
-	      }
+	  // a comment begins at the start of a line or after whitespace,
+	  // `foo#bar` (as in `nix run nixpkgs#btop`) is not a comment
+	  function COMMENT_BOUNDARY_CALLBACK(match, response) {
+	    if (match.index === 0) {
+	      return;
 	    }
+
+	    const charBeforeMatch = match.input[match.index - 1];
+	    if (/\s/.test(charBeforeMatch)) {
+	      return;
+	    }
+
+	    response.ignoreMatch();
+	  }
+
+	  // note: we can not use an array `match` + `scope: {}` here as that
+	  // would silently drop the `contains` of COMMENT() (ie. doctags)
+	  const COMMENT = hljs.inherit(
+	    hljs.COMMENT(/#/, /$/),
+	    { 'on:begin': COMMENT_BOUNDARY_CALLBACK }
 	  );
 	  const HERE_DOC = {
 	    begin: /<<-?\s*(?=\w+)/,
@@ -19773,11 +20207,16 @@ function requireBash () {
 	    relevance: 10
 	  });
 	  const FUNCTION = {
-	    className: 'function',
-	    begin: /\w[\w\d_]*\s*\(\s*\)\s*\{/,
+	    scope: 'function',
+	    begin: /\b\w+\s*\(\s*\)\s*\{/,
 	    returnBegin: true,
-	    contains: [ hljs.inherit(hljs.TITLE_MODE, { begin: /\w[\w\d_]*/ }) ],
+	    contains: [ hljs.inherit(hljs.TITLE_MODE, { begin: /\w+/ }) ],
 	    relevance: 0
+	  };
+
+	  const BASH_ARGUMENTS = {
+	    match: [ /\s/, /-{1,2}[\w-]+/ ],
+	    scope: { 2: "attr" }
 	  };
 
 	  const KEYWORDS = [
@@ -20058,6 +20497,7 @@ function requireBash () {
 	      FUNCTION,
 	      ARITHMETIC,
 	      COMMENT,
+	      BASH_ARGUMENTS,
 	      HERE_DOC,
 	      PATH_MODE,
 	      QUOTE_STRING,
@@ -20191,6 +20631,25 @@ function requireC () {
 	  ],
 	    relevance: 0
 	  };  
+
+	  const CONTINUED_PREPROCESSOR_NUMBER = {
+	    scope: 'number',
+	    begin: /[+-]?\b[0-9](?:'?[0-9])*(?:'\\\n[0-9](?:'?[0-9])*)+/
+	  };
+
+	  const UNHIGHLIGHTED_PREPROCESSOR_NUMBER = {
+	    begin: /[+-]?\b[0-9](?:'?[0-9])*(?:'\\\n[0-9](?:'?[0-9])*)*/
+	  };
+
+	  const PREPROCESSOR_CONTAINS = [
+	    {
+	      begin: /\\\n/,
+	      relevance: 0
+	    },
+	    hljs.inherit(STRINGS, { className: 'string' }),
+	    C_LINE_COMMENT_MODE,
+	    hljs.C_BLOCK_COMMENT_MODE
+	  ];
 	  
 	  // `#include` is the only preprocessor directive that takes an angle-bracket
 	  // quoted header (`#include <header>`). Scoping that rule to `#include` keeps
@@ -20220,19 +20679,26 @@ function requireC () {
 
 	  const PREPROCESSOR = {
 	    className: 'meta',
-	    begin: /#\s*[a-z]+\b/,
 	    end: /$/,
 	    keywords: { keyword:
 	        'if else elif endif define undef warning error line '
 	        + 'pragma _Pragma ifdef ifndef elifdef elifndef include' },
-	    contains: [
+	    variants: [
 	      {
-	        begin: /\\\n/,
-	        relevance: 0
+	        begin: /#\s*define\b/,
+	        contains: [
+	          CONTINUED_PREPROCESSOR_NUMBER,
+	          NUMBERS,
+	          ...PREPROCESSOR_CONTAINS
+	        ]
 	      },
-	      hljs.inherit(STRINGS, { className: 'string' }),
-	      C_LINE_COMMENT_MODE,
-	      hljs.C_BLOCK_COMMENT_MODE
+	      {
+	        begin: /#\s*[a-z]+\b/,
+	        contains: [
+	          UNHIGHLIGHTED_PREPROCESSOR_NUMBER,
+	          ...PREPROCESSOR_CONTAINS
+	        ]
+	      }
 	    ]
 	  };
 
@@ -20336,20 +20802,98 @@ function requireC () {
 	    "imaginary"
 	  ];
 
+	  const C_LITERALS = [
+	    "true",
+	    "false",
+	    "NULL"
+	  ];
+
+	  // C library names only. C++ std types belong in cpp.js (#4103).
+	  const C_BUILT_INS = [
+	    "stdin",
+	    "stdout",
+	    "stderr",
+	    "abort",
+	    "abs",
+	    "acos",
+	    "asin",
+	    "atan2",
+	    "atan",
+	    "calloc",
+	    "ceil",
+	    "cosh",
+	    "cos",
+	    "exit",
+	    "exp",
+	    "fabs",
+	    "floor",
+	    "fmod",
+	    "fprintf",
+	    "fputs",
+	    "free",
+	    "frexp",
+	    "fscanf",
+	    "isalnum",
+	    "isalpha",
+	    "iscntrl",
+	    "isdigit",
+	    "isgraph",
+	    "islower",
+	    "isprint",
+	    "ispunct",
+	    "isspace",
+	    "isupper",
+	    "isxdigit",
+	    "tolower",
+	    "toupper",
+	    "labs",
+	    "ldexp",
+	    "log10",
+	    "log",
+	    "malloc",
+	    "realloc",
+	    "memchr",
+	    "memcmp",
+	    "memcpy",
+	    "memset",
+	    "modf",
+	    "pow",
+	    "printf",
+	    "putchar",
+	    "puts",
+	    "scanf",
+	    "sinh",
+	    "sin",
+	    "snprintf",
+	    "sprintf",
+	    "sqrt",
+	    "sscanf",
+	    "strcat",
+	    "strchr",
+	    "strcmp",
+	    "strcpy",
+	    "strcspn",
+	    "strlen",
+	    "strncat",
+	    "strncmp",
+	    "strncpy",
+	    "strpbrk",
+	    "strrchr",
+	    "strspn",
+	    "strstr",
+	    "tanh",
+	    "tan",
+	    "vfprintf",
+	    "vprintf",
+	    "vsprintf"
+	  ];
+
 	  const KEYWORDS = {
 	    keyword: C_KEYWORDS,
 	    type: C_TYPES,
-	    literal: 'true false NULL',
+	    literal: C_LITERALS,
 	    // TODO: apply hinting work similar to what was done in cpp.js
-	    built_in: 'std string wstring cin cout cerr clog stdin stdout stderr stringstream istringstream ostringstream '
-	      + 'auto_ptr deque list queue stack vector map set pair bitset multiset multimap unordered_set '
-	      + 'unordered_map unordered_multiset unordered_multimap priority_queue make_pair array shared_ptr abort terminate abs acos '
-	      + 'asin atan2 atan calloc ceil cosh cos exit exp fabs floor fmod fprintf fputs free frexp '
-	      + 'fscanf future isalnum isalpha iscntrl isdigit isgraph islower isprint ispunct isspace isupper '
-	      + 'isxdigit tolower toupper labs ldexp log10 log malloc realloc memchr memcmp memcpy memset modf pow '
-	      + 'printf putchar puts scanf sinh sin snprintf sprintf sqrt sscanf strcat strchr strcmp '
-	      + 'strcpy strcspn strlen strncat strncmp strncpy strpbrk strrchr strspn strstr tanh tan '
-	      + 'vfprintf vprintf vsprintf endl initializer_list unique_ptr',
+	    built_in: C_BUILT_INS
 	  };
 
 	  const EXPRESSION_CONTAINS = [
@@ -20609,7 +21153,9 @@ function requireCpp () {
 	    scope: 'meta',
 	    begin: /#\s*include\b/,
 	    end: /$/,
-	    keywords: { keyword: 'include' },
+	    keywords: [
+	      'include'
+	    ],
 	    contains: [
 	      {
 	        // the `\` at the end of a line signaling continuation
@@ -20625,21 +21171,63 @@ function requireCpp () {
 	    ]
 	  };
 
+	  const CONTINUED_PREPROCESSOR_NUMBER = {
+	    scope: 'number',
+	    begin: /[+-]?\b[0-9](?:'?[0-9])*(?:'\\\n[0-9](?:'?[0-9])*)+/
+	  };
+
+	  const UNHIGHLIGHTED_PREPROCESSOR_NUMBER = {
+	    begin: /[+-]?\b[0-9](?:'?[0-9])*(?:'\\\n[0-9](?:'?[0-9])*)*/
+	  };
+
+	  const PREPROCESSOR_CONTAINS = [
+	    {
+	      begin: /\\\n/,
+	      relevance: 0
+	    },
+	    hljs.inherit(STRINGS, { className: 'string' }),
+	    C_LINE_COMMENT_MODE,
+	    hljs.C_BLOCK_COMMENT_MODE
+	  ];
+
 	  const PREPROCESSOR = {
 	    className: 'meta',
-	    begin: /#\s*[a-z]+\b/,
 	    end: /$/,
-	    keywords: { keyword:
-	        'if else elif endif define undef warning error line '
-	        + 'pragma _Pragma ifdef ifndef include' },
-	    contains: [
+	    keywords: [
+	      'if',
+	      'else',
+	      'elif',
+	      'embed',
+	      'endif',
+	      'define',
+	      'undef',
+	      'warning',
+	      'error',
+	      'line',
+	      'pragma',
+	      '_Pragma',
+	      'ifdef',
+	      'ifndef',
+	      'elifdef',
+	      'elifndef',
+	      'include'
+	    ],
+	    variants: [
 	      {
-	        begin: /\\\n/,
-	        relevance: 0
+	        begin: /#\s*define\b/,
+	        contains: [
+	          CONTINUED_PREPROCESSOR_NUMBER,
+	          NUMBERS,
+	          ...PREPROCESSOR_CONTAINS
+	        ]
 	      },
-	      hljs.inherit(STRINGS, { className: 'string' }),
-	      C_LINE_COMMENT_MODE,
-	      hljs.C_BLOCK_COMMENT_MODE
+	      {
+	        begin: /#\s*[a-z]+\b/,
+	        contains: [
+	          UNHIGHLIGHTED_PREPROCESSOR_NUMBER,
+	          ...PREPROCESSOR_CONTAINS
+	        ]
+	      }
 	    ]
 	  };
 
@@ -20654,7 +21242,6 @@ function requireCpp () {
 	    relevance: 0
 	  };
 
-	  const FUNCTION_TITLE = regex.optional(NAMESPACE_RE) + hljs.IDENT_RE + '\\s*\\(';
 	  // Bounded on purpose: an unbounded quantifier here consumes an arbitrarily
 	  // long run of words, and when no function title follows it the engine retries
 	  // the title at every token boundary of that run - quadratic in the size of
@@ -20688,6 +21275,7 @@ function requireCpp () {
 	    'constexpr',
 	    'constinit',
 	    'continue',
+	    'contract_assert',
 	    'decltype',
 	    'default',
 	    'delete',
@@ -20718,8 +21306,10 @@ function requireCpp () {
 	    'or',
 	    'or_eq',
 	    'override',
+	    'pre',
 	    'private',
 	    'protected',
+	    'post',
 	    'public',
 	    'reflexpr',
 	    'register',
@@ -20749,8 +21339,16 @@ function requireCpp () {
 	    'volatile',
 	    'while',
 	    'xor',
-	    'xor_eq'
+	    'xor_eq',
+	    '_Atomic',
+	    '_BitInt'
 	  ];
+
+	  // WHY: strip `|N` relevance suffixes (e.g. const_cast|10) so `|10` is not
+	  // compiled as an extra empty/numeric alternative in this lookahead.
+	  const FUNCTION_TITLE = regex.optional(NAMESPACE_RE)
+	    + `\\b(?!(?:${RESERVED_KEYWORDS.map((k) => k.replace(/\|\d+/, '')).join('|')})\\b)`
+	    + hljs.IDENT_RE + '\\s*\\(';
 
 	  // https://en.cppreference.com/w/cpp/keyword
 	  const RESERVED_TYPES = [
@@ -20954,15 +21552,18 @@ function requireCpp () {
 	    _type_hints: TYPE_HINTS
 	  };
 
+	  const RESERVED_KEYWORD_RE = regex.either(
+	    ...RESERVED_KEYWORDS.map(keyword => keyword.replace(/\|\d+$/, ''))
+	  );
+
 	  const FUNCTION_DISPATCH = {
-	    className: 'function.dispatch',
-	    relevance: 0,
+	    scope: 'function.dispatch',
 	    keywords: {
 	      // Only for relevance, not highlighting.
 	      _hint: FUNCTION_HINTS },
 	    begin: regex.concat(
 	      /\b/,
-	      `(?!${RESERVED_KEYWORDS.join('|')})`,
+	      `(?!${RESERVED_KEYWORD_RE}\\b)`,
 	      hljs.IDENT_RE,
 	      regex.lookahead(/(<[^<>]+>|)\s*\(/))
 	  };
@@ -21324,9 +21925,8 @@ function requireCsharp () {
 	    relevance: 0
 	  };
 	  const RAW_STRING = {
-	    className: 'string',
-	    begin: /"""("*)(?!")(.|\n)*?"""\1/,
-	    relevance: 1
+	    scope: 'string',
+	    begin: /"""("*)(?!")(?:(?!"""\1(?!"))[^])*?"""\1(?!")/
 	  };
 	  const VERBATIM_STRING = {
 	    className: 'string',
@@ -21497,10 +22097,10 @@ function requireCsharp () {
 	      },
 	      {
 	        // [Attributes("")]
-	        className: 'meta',
-	        begin: '^\\s*\\[(?=[\\w])',
+	        scope: 'meta',
+	        begin: /^[^\S\r\n\u2028\u2029]*\[(?=\w)/,
 	        excludeBegin: true,
-	        end: '\\]',
+	        end: /\]/,
 	        excludeEnd: true,
 	        contains: [
 	          {
@@ -21517,8 +22117,10 @@ function requireCsharp () {
 	        relevance: 0
 	      },
 	      {
-	        className: 'function',
-	        begin: '(' + TYPE_IDENT_RE + '\\s+)+' + hljs.IDENT_RE + '\\s*(<[^=]+>\\s*)?\\(',
+	        scope: 'function',
+	        // a method's own type parameters never nest, so `<[^<>=]+>` stops at the
+	        // first '>': in `Task<int> Run<T>(` the name is `Run`, not `Task`
+	        begin: '\\b(' + TYPE_IDENT_RE + '\\s+){1,10}' + hljs.IDENT_RE + '\\s*(<[^<>=]+>\\s*)?\\(',
 	        returnBegin: true,
 	        end: /\s*[{;=]/,
 	        excludeEnd: true,
@@ -21530,7 +22132,7 @@ function requireCsharp () {
 	            relevance: 0
 	          },
 	          {
-	            begin: hljs.IDENT_RE + '\\s*(<[^=]+>\\s*)?\\(',
+	            begin: hljs.IDENT_RE + '\\s*(<[^<>=]+>\\s*)?\\(',
 	            returnBegin: true,
 	            contains: [
 	              hljs.TITLE_MODE,
@@ -21566,13 +22168,70 @@ function requireCsharp () {
 	return csharp_1;
 }
 
+/**
+ * A CSS escape sequence: a backslash followed either by up to six hex digits
+ * (with an optional single trailing space) or by any one character that is not
+ * a hex digit. Newlines cannot be escaped.
+ *
+ * The hex branches are kept disjoint so the sequence cannot be split more than
+ * one way, which would let the surrounding quantifier backtrack exponentially.
+ * A run of six digits is only taken when a seventh follows, since a hex escape
+ * stops after six; every shorter run has to reach a non-hex character.
+ *
+ * https://www.w3.org/TR/css-syntax-3/#escaping
+ */
+
 var css_1;
 var hasRequiredCss;
 
 function requireCss () {
 	if (hasRequiredCss) return css_1;
 	hasRequiredCss = 1;
+	const ESCAPE_RE = '\\\\(?:'
+	  // The first six hex digits of a longer run; the seventh belongs to the name.
+	  + '[\\da-fA-F]{6}(?=[\\da-fA-F])'
+	  // A complete run of one to six hex digits, optionally followed by one space.
+	  + '|[\\da-fA-F]{1,6}(?![\\da-fA-F]) ?'
+	  // A non-hex escape such as \:; CR and LF cannot follow the backslash.
+	  + '|[^\\da-fA-F\\r\\n]'
+	  + ')';
+
+	/**
+	 * Builds a selector name pattern that also accepts CSS escape sequences, so
+	 * that names such as `.dark\\:hover\\:bg-sky-500` are matched in one piece
+	 * instead of breaking apart at the backslash.
+	 *
+	 * @param {string} first character class the name may begin with
+	 * @param {string} rest character class the remaining characters may use
+	 */
+	const SELECTOR_IDENT_RE = (first, rest) =>
+	  '(?:' + first + '|' + ESCAPE_RE + ')(?:' + rest + '|' + ESCAPE_RE + ')*';
+
+	// Longest first. A shorter alternative wins if it is listed earlier (`s` before `svmin`).
+	const CSS_LENGTH_UNITS = [
+	  'svmin', 'svmax',
+	  'lvmin', 'lvmax',
+	  'dvmin', 'dvmax',
+	  'cqmin', 'cqmax',
+	  'vmin', 'vmax',
+	  'dpcm', 'dppx',
+	  'grad', 'turn',
+	  'svw', 'svh', 'svi', 'svb',
+	  'lvw', 'lvh', 'lvi', 'lvb',
+	  'dvw', 'dvh', 'dvi', 'dvb',
+	  'cqw', 'cqh', 'cqi', 'cqb',
+	  'rem', 'dpi', 'kHz',
+	  'deg', 'rad',
+	  'em', 'ex', 'ch',
+	  'vw', 'vh', 'vi', 'vb',
+	  'cm', 'mm', 'in', 'pt', 'pc', 'px',
+	  'Hz', 'ms',
+	  '%', 's'
+	];
+
 	const MODES = (hljs) => {
+	  const regex = hljs.regex;
+
 	  return {
 	    IMPORTANT: {
 	      scope: 'meta',
@@ -21591,6 +22250,30 @@ function requireCss () {
 	      className: "built_in",
 	      begin: /[\w-]+(?=\()/
 	    },
+	    // url() and Less data-uri() take a quoted string or an unquoted URL token.
+	    // The name is scoped here so it is not eaten before FUNCTION_DISPATCH, and
+	    // the opening parenthesis is consumed but not scoped. Quoted arguments stay
+	    // real strings, including data-uri's two-string form. An unquoted token may
+	    // contain commas (data URLs). A comma does not start a token, so it stays
+	    // plain between data-uri's quoted arguments. The mode also ends at a newline
+	    // so a missing ')' cannot consume the next rule.
+	    URL_FUNCTION: {
+	      begin: [/\b(?:url|data-uri)\b/, /\(/],
+	      beginScope: { 1: 'built_in' },
+	      end: /\)|\n/,
+	      // A missing ')' must not scan into the next rule for a later parenthesis.
+	      endsWithParent: true,
+	      contains: [
+	        hljs.APOS_STRING_MODE,
+	        hljs.QUOTE_STRING_MODE,
+	        {
+	          scope: 'string',
+	          // Do not start on a brace; that belongs to the surrounding rule.
+	          begin: /[^)\s,'"{}]/,
+	          end: /(?=[)\s'"{}])/
+	        }
+	      ]
+	    },
 	    ATTRIBUTE_SELECTOR_MODE: {
 	      scope: 'selector-attr',
 	      begin: /\[/,
@@ -21603,20 +22286,35 @@ function requireCss () {
 	    },
 	    CSS_NUMBER_MODE: {
 	      scope: 'number',
-	      begin: hljs.NUMBER_RE + '(' +
-	        '%|em|ex|ch|rem' +
-	        '|vw|vh|vmin|vmax' +
-	        '|cm|mm|in|pt|pc|px' +
-	        '|deg|grad|rad|turn' +
-	        '|s|ms' +
-	        '|Hz|kHz' +
-	        '|dpi|dpcm|dppx' +
-	        ')?',
+	      begin: regex.concat(
+	        hljs.NUMBER_RE,
+	        regex.optional(regex.either(...CSS_LENGTH_UNITS))
+	      )
+	    },
+	    // Consume identifiers before CSS_NUMBER_MODE can split a digit after '-'.
+	    // preserve-3d / --gray-500 start at a letter; --3d starts at '--', before
+	    // the number rule can match the digit. Forward scan only: no lookbehind
+	    // (v11) and no callback. relevance 0 so idents do not affect autodetection.
+	    CSS_IDENTIFIER: {
+	      match: /[a-zA-Z_][a-zA-Z0-9_-]*|--[0-9][a-zA-Z0-9_-]*/,
 	      relevance: 0
 	    },
 	    CSS_VARIABLE: {
-	      className: "attr",
-	      begin: /--[A-Za-z_][A-Za-z0-9_-]*/
+	      // A dashed identifier can start with another hyphen or a digit after '--'.
+	      scope: "attr",
+	      match: /--[A-Za-z0-9_-]+/
+	    },
+	    // `from` / `to` keyframe selectors (scoped like CSS does it). Only a whole
+	    // word whose next token is `{`, `,`, end of line, or the start of a
+	    // comment. Comment rules already in the grammar consume the comment; do
+	    // not lex it here. Leave `to right`, `@for $i from 1 through 3`, and
+	    // `&-leave-to {}` alone.
+	    KEYFRAME_POSITION: {
+	      match: [
+	        /(?:^|[\s,{}])/,
+	        /(?:from|to)(?=\s*(?:\/\*|\/\/|[{,]|$))/
+	      ],
+	      scope: { 2: "selector-tag" }
 	    }
 	  };
 	};
@@ -21750,6 +22448,43 @@ function requireCss () {
 	  ...SVG_TAGS,
 	];
 
+	// Root and limit selectors live in the @scope prelude, not in a declaration.
+	const SCOPE_AT_RULE = (hljs, modes, {
+	  lineComments = false,
+	  selectorInterpolation
+	} = {}) => {
+	  const regex = hljs.regex;
+	  const comments = lineComments
+	    ? [ hljs.C_BLOCK_COMMENT_MODE, hljs.C_LINE_COMMENT_MODE ]
+	    : [ hljs.C_BLOCK_COMMENT_MODE ];
+	  const ident = SELECTOR_IDENT_RE('[a-zA-Z_-]', '[a-zA-Z0-9_-]');
+	  const id = SELECTOR_IDENT_RE('[a-zA-Z0-9_-]', '[a-zA-Z0-9_-]');
+	  const selectorGroup = {
+	    begin: /\(/,
+	    end: /\)/,
+	    contains: [
+	      ...comments,
+	      modes.ATTRIBUTE_SELECTOR_MODE,
+	      ...(selectorInterpolation ? [selectorInterpolation] : []),
+	      { match: regex.concat(/\./, ident), scope: 'selector-class' },
+	      { match: regex.concat(/#/, id), scope: 'selector-id' },
+	      {
+	        match: regex.concat(/::?/, '(?:' + PSEUDO_SELECTORS.join('|') + ')', /(?![\w-])/),
+	        scope: 'selector-pseudo'
+	      },
+	      'self'
+	    ]
+	  };
+	  return {
+	    // Less may use this name for a variable, a ruleset call, or a map lookup.
+	    begin: /@scope(?!\s*(?::|\[|\(\s*\)))(?=[\s({]|\/\*|$)/,
+	    beginScope: 'keyword',
+	    end: /(?=[{};])/,
+	    keywords: { $pattern: /[a-z-]+/, keyword: 'to' },
+	    contains: [ ...comments, selectorGroup ]
+	  };
+	};
+
 	// Sorting, then reversing makes sure longer attributes/elements like
 	// `font-weight` are matched fully instead of getting false positives on say `font`
 
@@ -21764,6 +22499,7 @@ function requireCss () {
 	  'device-height',
 	  'device-width',
 	  'display-mode',
+	  'dynamic-range',
 	  'forced-colors',
 	  'grid',
 	  'height',
@@ -21776,12 +22512,14 @@ function requireCss () {
 	  'pointer',
 	  'prefers-color-scheme',
 	  'prefers-contrast',
+	  'prefers-reduced-data',
 	  'prefers-reduced-motion',
 	  'prefers-reduced-transparency',
 	  'resolution',
 	  'scan',
 	  'scripting',
 	  'update',
+	  'video-dynamic-range',
 	  'width',
 	  // TODO: find a better solution?
 	  'min-width',
@@ -21853,8 +22591,17 @@ function requireCss () {
 	  'where' // where()
 	].sort().reverse();
 
+	const DETAIL_AND_FORM_CONTROL_PSEUDO_ELEMENTS = [
+	  'checkmark',
+	  'details-content',
+	  'file-selector-button',
+	  'picker',
+	  'picker-icon'
+	];
+
 	// https://developer.mozilla.org/en-US/docs/Web/CSS/Pseudo-elements
 	const PSEUDO_ELEMENTS = [
+	  ...DETAIL_AND_FORM_CONTROL_PSEUDO_ELEMENTS,
 	  'after',
 	  'backdrop',
 	  'before',
@@ -21863,12 +22610,21 @@ function requireCss () {
 	  'first-letter',
 	  'first-line',
 	  'grammar-error',
+	  'highlight',
 	  'marker',
 	  'part',
 	  'placeholder',
+	  'search-text',
 	  'selection',
 	  'slotted',
-	  'spelling-error'
+	  'spelling-error',
+	  'target-text',
+	  'view-transition',
+	  'view-transition-group',
+	  'view-transition-group-children',
+	  'view-transition-image-pair',
+	  'view-transition-old',
+	  'view-transition-new',
 	].sort().reverse();
 
 	const ATTRIBUTES = [
@@ -21879,6 +22635,7 @@ function requireCss () {
 	  'alignment-baseline',
 	  'all',
 	  'anchor-name',
+	  'anchor-scope',
 	  'animation',
 	  'animation-composition',
 	  'animation-delay',
@@ -22251,6 +23008,10 @@ function requireCss () {
 	  'pointer-events',
 	  'position',
 	  'position-anchor',
+	  'position-area',
+	  'position-try',
+	  'position-try-fallbacks',
+	  'position-try-order',
 	  'position-visibility',
 	  'print-color-adjust',
 	  'quotes',
@@ -22369,7 +23130,10 @@ function requireCss () {
 	  'view-timeline-axis',
 	  'view-timeline-inset',
 	  'view-timeline-name',
+	  'view-transition-class',
+	  'view-transition-group',
 	  'view-transition-name',
+	  'view-transition-scope',
 	  'visibility',
 	  'voice-balance',
 	  'voice-duration',
@@ -22394,6 +23158,56 @@ function requireCss () {
 	  'zoom'
 	].sort().reverse();
 
+	const COUNTER_STYLE_DESCRIPTORS = [
+	  'additive-symbols', 'fallback', 'negative', 'pad', 'prefix',
+	  'range', 'speak-as', 'suffix', 'symbols', 'system'
+	];
+
+	const COUNTER_STYLE_AT_RULE = (hljs, modes, { lineComments = false } = {}) => {
+	  const regex = hljs.regex;
+	  const comments = lineComments
+	    ? [ hljs.C_BLOCK_COMMENT_MODE, hljs.C_LINE_COMMENT_MODE ]
+	    : [ hljs.C_BLOCK_COMMENT_MODE ];
+	  const trivia = /(?:[\t\n\f\r ]|\/\*(?:[^*]|\*(?!\/))*\*\/)/;
+	  const ident = SELECTOR_IDENT_RE('[a-zA-Z_\\u0080-\\uffff-]', '[a-zA-Z0-9_\\u0080-\\uffff-]');
+	  const values = [
+	    ...comments,
+	    hljs.QUOTE_STRING_MODE,
+	    hljs.APOS_STRING_MODE,
+	    modes.CSS_NUMBER_MODE,
+	    modes.FUNCTION_DISPATCH
+	  ];
+	  const parameters = {
+	    begin: /\(/,
+	    end: /\)/,
+	    contains: [ ...values, 'self' ]
+	  };
+	  return {
+	    begin: regex.concat(
+	      /@counter-style/,
+	      regex.lookahead(regex.concat(trivia, '+', ident, trivia, '*', /\{/))
+	    ),
+	    beginScope: 'keyword',
+	    end: /\}/,
+	    contains: [
+	      ...comments,
+	      {
+	        begin: [
+	          /(?:^|[\s;{])/,
+	          regex.either(...COUNTER_STYLE_DESCRIPTORS),
+	          regex.lookahead(regex.concat(trivia, '*', /:/))
+	        ],
+	        beginScope: { 2: 'attribute' },
+	        end: /(?=[;}])/,
+	        contains: [ ...values, parameters ]
+	      }
+	    ]
+	  };
+	};
+
+	// some grammars use them all as a single group
+	const PSEUDO_SELECTORS = PSEUDO_CLASSES.concat(PSEUDO_ELEMENTS).sort().reverse();
+
 	/*
 	Language: CSS
 	Category: common, css, web
@@ -22408,7 +23222,7 @@ function requireCss () {
 	  const VENDOR_PREFIX = { begin: /-(webkit|moz|ms|o)-(?=[a-z])/ };
 	  const AT_MODIFIERS = "and or not only";
 	  const AT_PROPERTY_RE = /@-?\w[\w]*(-\w+)*/; // @-webkit-keyframes
-	  const IDENT_RE = '[a-zA-Z-][a-zA-Z0-9_-]*';
+	  const IDENT_RE = SELECTOR_IDENT_RE('[a-zA-Z-]', '[a-zA-Z0-9_-]');
 	  const STRINGS = [
 	    hljs.APOS_STRING_MODE,
 	    hljs.QUOTE_STRING_MODE
@@ -22425,13 +23239,14 @@ function requireCss () {
 	      keyframePosition: "selector-tag" },
 	    contains: [
 	      modes.BLOCK_COMMENT,
+	      COUNTER_STYLE_AT_RULE(hljs, modes),
 	      VENDOR_PREFIX,
 	      // to recognize keyframe 40% etc which are outside the scope of our
 	      // attribute value mode
 	      modes.CSS_NUMBER_MODE,
 	      {
 	        className: 'selector-id',
-	        begin: /#[A-Za-z0-9_-]+/,
+	        begin: '#' + SELECTOR_IDENT_RE('[A-Za-z0-9_-]', '[A-Za-z0-9_-]'),
 	        relevance: 0
 	      },
 	      {
@@ -22469,33 +23284,17 @@ function requireCss () {
 	          modes.CSS_NUMBER_MODE,
 	          modes.UNICODE_RANGE,
 	          ...STRINGS,
-	          // needed to highlight these as strings and to avoid issues with
-	          // illegal characters that might be inside urls that would trigger the
-	          // languages illegal stack
-	          {
-	            begin: /(url|data-uri)\(/,
-	            end: /\)/,
-	            relevance: 0, // from keywords
-	            keywords: { built_in: "url data-uri" },
-	            contains: [
-	              ...STRINGS,
-	              {
-	                className: "string",
-	                // any character other than `)` as in `url()` will be the start
-	                // of a string, which ends with `)` (from the parent mode)
-	                begin: /[^)]/,
-	                endsWithParent: true,
-	                excludeEnd: true
-	              }
-	            ]
-	          },
-	          modes.FUNCTION_DISPATCH
+	          // Swallow URL tokens before illegal `=`, `'`, or `$` can see them.
+	          modes.URL_FUNCTION,
+	          modes.FUNCTION_DISPATCH,
+	          // after functions, so `var`/`calc` stay built_in; see CSS_IDENTIFIER
+	          modes.CSS_IDENTIFIER
 	        ]
 	      },
+	      SCOPE_AT_RULE(hljs, modes),
 	      {
 	        begin: regex.lookahead(/@/),
 	        end: '[{;]',
-	        relevance: 0,
 	        illegal: /:/, // break on Less variables @var: ...
 	        contains: [
 	          {
@@ -22503,16 +23302,22 @@ function requireCss () {
 	            begin: AT_PROPERTY_RE
 	          },
 	          {
-	            begin: /\s/,
+	            // Prelude starts at whitespace, `(`, or a comment — not `:`, so
+	            // `@supports:` still hits illegal and stays a Less variable.
+	            begin: /(?=[\s(/])/,
 	            endsWithParent: true,
 	            excludeEnd: true,
-	            relevance: 0,
 	            keywords: {
 	              $pattern: /[a-z-]+/,
 	              keyword: AT_MODIFIERS,
 	              attribute: MEDIA_FEATURES.join(" ")
 	            },
 	            contains: [
+	              modes.BLOCK_COMMENT,
+	              {
+	                match: /\bselector(?=\()/,
+	                scope: 'built_in'
+	              },
 	              {
 	                begin: /[a-z-]+(?=:)/,
 	                className: "attribute"
@@ -22550,7 +23355,6 @@ function requireMarkdown () {
 	if (hasRequiredMarkdown) return markdown_1;
 	hasRequiredMarkdown = 1;
 	function markdown(hljs) {
-	  const regex = hljs.regex;
 	  const INLINE_HTML = {
 	    begin: /<\/?[A-Za-z_]/,
 	    end: '>',
@@ -22565,8 +23369,20 @@ function requireMarkdown () {
 	    className: 'code',
 	    variants: [
 	      // TODO: fix to allow these to work with sublanguage also
-	      { begin: '(`{3,})[^`](.|\\n)*?\\1`*[ ]*' },
-	      { begin: '(~{3,})[^~](.|\\n)*?\\1~*[ ]*' },
+	      // Per CommonMark §4.5, a closing fence must be at least as long (>=) as
+	      // the opening fence; shorter fences inside are content, longer ones close it.
+	      {
+	        begin: /(`{3,})(?=[^`])/,
+	        end: /(`{3,})[ ]*/,
+	        'on:begin': (m, resp) => { resp.data._beginLen = m[1].length; },
+	        'on:end': (m, resp) => { if (m[1].length < resp.data._beginLen) resp.ignoreMatch(); }
+	      },
+	      {
+	        begin: /(~{3,})(?=[^~])/,
+	        end: /(~{3,})[ ]*/,
+	        'on:begin': (m, resp) => { resp.data._beginLen = m[1].length; },
+	        'on:end': (m, resp) => { if (m[1].length < resp.data._beginLen) resp.ignoreMatch(); }
+	      },
 	      // needed to allow markdown as a sublanguage to work
 	      {
 	        begin: '```',
@@ -22616,40 +23432,79 @@ function requireMarkdown () {
 	      }
 	    ]
 	  };
-	  const URL_SCHEME = /[A-Za-z][A-Za-z0-9+.-]*/;
+	  // The modes below consume the actual link. To decide whether to enter
+	  // them, scan once per line for the last complete separator of each kind.
+	  // Every earlier opening bracket can reuse those positions (#4631).
+	  const scheme = /(?:(?:data|javascript|mailto):|[A-Za-z][A-Za-z0-9+.-]*:\/\/)/y;
+	  function scanLinks(text, start) {
+	    const last = {
+	      reference: -1,
+	      absolute: -1,
+	      relative: -1,
+	      any: -1
+	    };
+	    const pending = Object.assign({}, last);
+	    let end = start;
+	    for (; end < text.length && !/[\n\r\u2028\u2029]/.test(text[end]); end++) {
+	      if (text[end] === ']') {
+	        last.reference = pending.reference;
+	        if (text[end + 1] === '[') pending.reference = end;
+	        if (text[end + 1] !== '(') continue;
+	        pending.any = end;
+	        scheme.lastIndex = end + 2;
+	        if (scheme.test(text)) pending.absolute = end;
+	        if (/[./?&#]/.test(text[end + 2])) pending.relative = end;
+	      } else if (text[end] === ')') {
+	        last.any = pending.any;
+	        last.absolute = pending.absolute;
+	        last.relative = pending.relative;
+	      }
+	    }
+	    return {
+	      start,
+	      end,
+	      last
+	    };
+	  }
+
+	  // Variants share mode data. Compiled modes outlive a highlight call, so
+	  // positions are valid only for the same input and scanned line.
+	  const linkData = {};
+	  function linkVariant(kind, relevance) {
+	    return {
+	      data: linkData,
+	      begin: /\[/,
+	      relevance,
+	      'on:begin': (match, response) => {
+	        const { index } = match;
+	        const { data } = response;
+	        if (data.input !== match.input || index < data.line.start || index >= data.line.end) {
+	          data.line = scanLinks(match.input, index);
+	          data.input = match.input;
+	        }
+	        const { last } = data.line;
+	        // Only the catch-all variant accepts empty text.
+	        if (last[kind] < index + (kind === 'any' ? 1 : 2)) response.ignoreMatch();
+	      }
+	    };
+	  }
+
+	  // Keep the resumed matcher at this position when all variants decline.
+	  const PLAIN_BRACKET = {
+	    match: /\[/,
+	    relevance: 0
+	  };
 	  const LINK = {
 	    variants: [
-	      // too much like nested array access in so many languages
-	      // to have any real relevance
-	      {
-	        begin: /\[.+?\]\[.*?\]/,
-	        relevance: 0
-	      },
-	      // popular internet URLs
-	      {
-	        begin: /\[.+?\]\(((data|javascript|mailto):|(?:http|ftp)s?:\/\/).*?\)/,
-	        relevance: 2
-	      },
-	      {
-	        begin: regex.concat(/\[.+?\]\(/, URL_SCHEME, /:\/\/.*?\)/),
-	        relevance: 2
-	      },
-	      // relative urls
-	      {
-	        begin: /\[.+?\]\([./?&#].*?\)/,
-	        relevance: 1
-	      },
-	      // whatever else, lower relevance (might not be a link at all)
-	      {
-	        begin: /\[.*?\]\(.*?\)/,
-	        relevance: 0
-	      }
+	      linkVariant('reference', 0),
+	      linkVariant('absolute', 2),
+	      linkVariant('relative', 1),
+	      linkVariant('any', 0)
 	    ],
 	    returnBegin: true,
 	    contains: [
-	      {
-	        // empty strings for alt or link text
-	        match: /\[(?=\])/ },
+	      // empty strings for alt or link text
+	      { match: /\[(?=\])/ },
 	      {
 	        className: 'string',
 	        relevance: 0,
@@ -22716,7 +23571,8 @@ function requireMarkdown () {
 
 	  let CONTAINABLE = [
 	    INLINE_HTML,
-	    LINK
+	    LINK,
+	    PLAIN_BRACKET
 	  ];
 
 	  [
@@ -22760,7 +23616,7 @@ function requireMarkdown () {
 	  };
 
 	  const ENTITY = {
-	    //https://spec.commonmark.org/0.31.2/#entity-references
+	    // https://spec.commonmark.org/0.31.2/#entity-references
 	    scope: 'literal',
 	    match: /&([a-zA-Z0-9]+|#[0-9]{1,7}|#[Xx][0-9a-fA-F]{1,6});/
 	  };
@@ -22785,6 +23641,7 @@ function requireMarkdown () {
 	      CODE,
 	      LINK,
 	      LINK_REFERENCE,
+	      PLAIN_BRACKET,
 	      ENTITY
 	    ]
 	  };
@@ -23103,6 +23960,35 @@ function requireRuby () {
 	    ]
 	  };
 
+	  const REGEXP_CONTAINS = [
+	    hljs.BACKSLASH_ESCAPE,
+	    SUBST,
+	    {
+	      begin: /\[/,
+	      end: /\]/,
+	      contains: [
+	        hljs.BACKSLASH_ESCAPE
+	      ]
+	    },
+	    {
+	      begin: /\{/,
+	      end: /\}/,
+	      contains: [ 'self', hljs.BACKSLASH_ESCAPE, SUBST ]
+	    }
+	  ];
+
+	  const REGEXP = {
+	    scope: 'regexp',
+	    contains: REGEXP_CONTAINS,
+	    illegal: /\n/,
+	    variants: [
+	      { begin: /%r\{/, end: /\}[a-z]*/ },
+	      { begin: /%r\(/, end: /\)[a-z]*/ },
+	      { begin: /%r!/, end: /![a-z]*/ },
+	      { begin: /%r\[/, end: /\][a-z]*/ }
+	    ]
+	  };
+
 	  const PARAMS = {
 	    variants: [
 	      {
@@ -23200,13 +24086,15 @@ function requireRuby () {
 	    UPPER_CASE_CONSTANT,
 	    CLASS_REFERENCE,
 	    METHOD_DEFINITION,
+	    REGEXP,
 	    {
 	      // swallow the scope resolution operator so `::` is not read as a symbol
 	      begin: '::'
 	    },
 	    {
-	      className: 'symbol',
-	      begin: hljs.UNDERSCORE_IDENT_RE + '(!|\\?)?:',
+	      scope: 'symbol',
+	      // `name:` is a symbol key, but `Name::method` is a scope resolution
+	      begin: regex.concat(hljs.UNDERSCORE_IDENT_RE, /(!|\?)?:(?!:)/),
 	      relevance: 0
 	    },
 	    {
@@ -23239,32 +24127,13 @@ function requireRuby () {
 	      keywords: 'unless',
 	      contains: [
 	        {
-	          className: 'regexp',
-	          contains: [
-	            hljs.BACKSLASH_ESCAPE,
-	            SUBST
-	          ],
+	          scope: 'regexp',
+	          contains: REGEXP_CONTAINS,
 	          illegal: /\n/,
 	          variants: [
 	            {
 	              begin: '/',
 	              end: '/[a-z]*'
-	            },
-	            {
-	              begin: /%r\{/,
-	              end: /\}[a-z]*/
-	            },
-	            {
-	              begin: '%r\\(',
-	              end: '\\)[a-z]*'
-	            },
-	            {
-	              begin: '%r!',
-	              end: '![a-z]*'
-	            },
-	            {
-	              begin: '%r\\[',
-	              end: '\\][a-z]*'
 	            }
 	          ]
 	        }
@@ -23285,9 +24154,10 @@ function requireRuby () {
 
 	  const IRB_DEFAULT = [
 	    {
-	      begin: /^\s*=>/,
+	      begin: /^[^\S\r\n\u2028\u2029]*=>/,
 	      starts: {
 	        end: '$',
+	        keywords: { literal: RUBY_KEYWORDS.literal },
 	        contains: RUBY_DEFAULT_CONTAINS
 	      }
 	    },
@@ -23342,6 +24212,7 @@ function requireGo () {
 	if (hasRequiredGo) return go_1;
 	hasRequiredGo = 1;
 	function go(hljs) {
+	  const regex = hljs.regex;
 	  const LITERALS = [
 	    "true",
 	    "false",
@@ -23351,12 +24222,15 @@ function requireGo () {
 	  const BUILT_INS = [
 	    "append",
 	    "cap",
+	    "clear",
 	    "close",
 	    "complex",
 	    "copy",
 	    "imag",
 	    "len",
 	    "make",
+	    "max",
+	    "min",
 	    "new",
 	    "panic",
 	    "print",
@@ -23366,8 +24240,10 @@ function requireGo () {
 	    "delete"
 	  ];
 	  const TYPES = [
+	    "any",
 	    "bool",
 	    "byte",
+	    "comparable",
 	    "complex64",
 	    "complex128",
 	    "error",
@@ -23420,6 +24296,22 @@ function requireGo () {
 	    literal: LITERALS,
 	    built_in: BUILT_INS
 	  };
+	  const PARAMS = {
+	    scope: 'params',
+	    begin: /\(/,
+	    end: /\)/,
+	    endsParent: true,
+	    keywords: KEYWORDS,
+	    illegal: /["']/
+	  };
+	  // a method's receiver, ie the `(c *exec.Cmd)` of `func (c *exec.Cmd) Run()` -
+	  // it must not end the function mode, otherwise the method name that follows
+	  // it is never seen; only a parenthesized group directly followed by
+	  // `name(` qualifies, so a plain function's argument list is unaffected
+	  const RECEIVER = hljs.inherit(PARAMS, {
+	    begin: regex.concat(/\(/, regex.lookahead(/[^)]+\)\s*(?!func\b)[a-zA-Z_]\w*\s*\(/)),
+	    endsParent: false
+	  });
 	  return {
 	    name: 'Go',
 	    aliases: [ 'golang' ],
@@ -23476,15 +24368,9 @@ function requireGo () {
 	        end: '\\s*(\\{|$)',
 	        excludeEnd: true,
 	        contains: [
+	          RECEIVER,
 	          hljs.TITLE_MODE,
-	          {
-	            className: 'params',
-	            begin: /\(/,
-	            end: /\)/,
-	            endsParent: true,
-	            keywords: KEYWORDS,
-	            illegal: /["']/
-	          }
+	          PARAMS
 	        ]
 	      }
 	    ]
@@ -23598,12 +24484,33 @@ function requireIni () {
 	hasRequiredIni = 1;
 	function ini(hljs) {
 	  const regex = hljs.regex;
+
+	  // TODO: post v12 lets use look-behind, until then a callback filter is used
+	  // const VALUE_BOUNDARY_RE = /(?<![\w.])/;
+	  function VALUE_BOUNDARY_CALLBACK(matchdata, response) {
+	    if (matchdata.index > 0) {
+	      const charBeforeMatch = matchdata.input[matchdata.index - 1];
+	      if (/[\w.]/.test(charBeforeMatch)) {
+	        // a number inside a larger bare token, like the `2` of `TLSv1.2`,
+	        // is not a value of its own
+	        response.ignoreMatch();
+	        return;
+	      }
+	    }
+
+	    // a number followed by `.digits` is part of a dotted token like `1.2.3`
+	    const nextTwo = matchdata.input.slice(matchdata.index + matchdata[0].length, matchdata.index + matchdata[0].length + 2);
+	    if (/^\.\d$/.test(nextTwo)) {
+	      response.ignoreMatch();
+	    }
+	  }
+
 	  const NUMBERS = {
-	    className: 'number',
+	    scope: 'number',
 	    relevance: 0,
 	    variants: [
-	      { begin: /([+-]+)?[\d]+_[\d_]+/ },
-	      { begin: hljs.NUMBER_RE }
+	      { begin: /([+-]+)?[\d]+_[\d_]+/, 'on:begin': VALUE_BOUNDARY_CALLBACK },
+	      { begin: hljs.NUMBER_RE, 'on:begin': VALUE_BOUNDARY_CALLBACK }
 	    ]
 	  };
 	  const COMMENTS = hljs.COMMENT();
@@ -23790,9 +24697,9 @@ function requireJava () {
 	  // Optional 1..n pairs of square brackets identifying an array type
 	  const ARRAY_BRACKETS_OPTIONAL_RE = '(?:(?:\\s*\\[\\s*])+)?';
 
-	  // A simple Java type: a type name, optionally followed by type arguments and/or array brackets
+	  // A simple Java type: a type name (optionally package-qualified), optionally followed by type arguments and/or array brackets
 	  // '<@@@>' is replaced with the pattern for optional type arguments by recurRegex below.
-	  const SIMPLE_TYPE_RE = JAVA_IDENT_RE + '<@@@>' + ARRAY_BRACKETS_OPTIONAL_RE;
+	  const SIMPLE_TYPE_RE = JAVA_IDENT_RE + '(?:\\.' + JAVA_IDENT_RE + ')*<@@@>' + ARRAY_BRACKETS_OPTIONAL_RE;
 
 	  // A bounded (? extends Number) or unbounded (?) wildcard type
 	  const WILDCARD_TYPE_RE = '\\?(?:\\s+(?:extends|super)\\s+' + SIMPLE_TYPE_RE + ')?';
@@ -24251,7 +25158,10 @@ function requireJavascript () {
 	        nextChar === "<" ||
 	        // the , gives away that this is not HTML
 	        // `<T, A extends keyof T, V>`
-	        nextChar === ","
+	        nextChar === "," ||
+	        // the [ gives away that this is a type assertion, not HTML
+	        // `<string[]>`
+	        nextChar === "["
 	        ) {
 	        response.ignoreMatch();
 	        return;
@@ -24431,6 +25341,7 @@ function requireJavascript () {
 	      hljs.C_LINE_COMMENT_MODE
 	    ]
 	  };
+	  const VALUE_START_RE = '(' + hljs.RE_STARTERS_RE + '|\\b(case|return|throw)\\b)\\s*';
 	  const SUBST_INTERNALS = [
 	    hljs.APOS_STRING_MODE,
 	    hljs.QUOTE_STRING_MODE,
@@ -24453,7 +25364,15 @@ function requireJavascript () {
 	      end: /\}/,
 	      keywords: KEYWORDS$1,
 	      contains: [
-	        "self"
+	        "self",
+	        COMMENT,
+	        { match: /\+\+|--/, skip: true }, // a slash after a postfix operator is division
+	        { // A regexp in value position can itself contain // or /*.
+	          begin: regex.concat(VALUE_START_RE, /(?=\/)/),
+	          end: /(?=\S)/,
+	          keywords: 'return throw case',
+	          contains: [COMMENT, hljs.inherit(hljs.REGEXP_MODE, { endsParent: true })]
+	        }
 	      ].concat(SUBST_INTERNALS)
 	    });
 	  const SUBST_AND_COMMENTS = [].concat(COMMENT, SUBST.contains);
@@ -24520,8 +25439,8 @@ function requireJavascript () {
 	    regex.either(
 	      // Hard coded exceptions
 	      /\bJSON/,
-	      // Float32Array, OutT
-	      /\b[A-Z][a-z]+([A-Z][a-z]*|\d)*/,
+	      // Float32Array, OutT, Si18n
+	      /\b[A-Z][a-z]+([A-Z][a-z]*|\d[a-z]+|\d)*/,
 	      // CSSFactory, CSSFactoryT
 	      /\b[A-Z]{2,}([A-Z][a-z]+|\d)+([A-Z][a-z]*)*/,
 	      // FPs, FPsT
@@ -24531,7 +25450,7 @@ function requireJavascript () {
 	      // BLAH
 	      // this will be flagged as a UPPER_CASE_CONSTANT instead
 	    ),
-	    className: "title.class",
+	    scope: "title.class",
 	    keywords: {
 	      _: [
 	        // se we still get relevance credit for JS library classes
@@ -24543,9 +25462,10 @@ function requireJavascript () {
 
 	  const USE_STRICT = {
 	    label: "use_strict",
-	    className: 'meta',
+	    scope: 'meta',
 	    relevance: 10,
-	    begin: /^\s*['"]use (strict|asm)['"]/
+	    // whitespace on the directive's own line only, never across a line break (#4582)
+	    match: /^[^\S\r\n\u2028\u2029]*['"]use (strict|asm)['"]/
 	  };
 
 	  const FUNCTION_DEFINITION = {
@@ -24660,7 +25580,7 @@ function requireJavascript () {
 	    aliases: ['js', 'jsx', 'mjs', 'cjs'],
 	    keywords: KEYWORDS$1,
 	    // this will be extended by TypeScript
-	    exports: { PARAMS_CONTAINS, CLASS_REFERENCE },
+	    exports: { PARAMS_CONTAINS, CLASS_REFERENCE, TEMPLATE_STRING },
 	    illegal: /#(?![$_A-Za-z])/,
 	    contains: [
 	      hljs.SHEBANG({
@@ -24687,7 +25607,7 @@ function requireJavascript () {
 	      },
 	      FUNCTION_VARIABLE,
 	      { // "value" container
-	        begin: '(' + hljs.RE_STARTERS_RE + '|\\b(case|return|throw)\\b)\\s*',
+	        begin: VALUE_START_RE,
 	        keywords: 'return throw case',
 	        relevance: 0,
 	        contains: [
@@ -24888,56 +25808,20 @@ function requireJson () {
 	return json_1;
 }
 
+/*
+ Language: Kotlin
+ Description: Kotlin is an OSS statically typed programming language that targets the JVM, Android, JavaScript and Native.
+ Author: Sergey Mashkov <cy6erGn0m@gmail.com>
+ Website: https://kotlinlang.org
+ Category: common
+ */
+
 var kotlin_1;
 var hasRequiredKotlin;
 
 function requireKotlin () {
 	if (hasRequiredKotlin) return kotlin_1;
 	hasRequiredKotlin = 1;
-	// https://docs.oracle.com/javase/specs/jls/se15/html/jls-3.html#jls-3.10
-	var decimalDigits = '[0-9](_*[0-9])*';
-	var frac = `\\.(${decimalDigits})`;
-	var hexDigits = '[0-9a-fA-F](_*[0-9a-fA-F])*';
-	var NUMERIC = {
-	  className: 'number',
-	  variants: [
-	    // DecimalFloatingPointLiteral
-	    // including ExponentPart
-	    { begin: `(\\b(${decimalDigits})((${frac})|\\.)?|(${frac}))` +
-	      `[eE][+-]?(${decimalDigits})[fFdD]?\\b` },
-	    // excluding ExponentPart
-	    { begin: `\\b(${decimalDigits})((${frac})[fFdD]?\\b|\\.([fFdD]\\b)?)` },
-	    { begin: `(${frac})[fFdD]?\\b` },
-	    { begin: `\\b(${decimalDigits})[fFdD]\\b` },
-
-	    // HexadecimalFloatingPointLiteral
-	    { begin: `\\b0[xX]((${hexDigits})\\.?|(${hexDigits})?\\.(${hexDigits}))` +
-	      `[pP][+-]?(${decimalDigits})[fFdD]?\\b` },
-
-	    // DecimalIntegerLiteral
-	    { begin: '\\b(0|[1-9](_*[0-9])*)[lL]?\\b' },
-
-	    // HexIntegerLiteral
-	    { begin: `\\b0[xX](${hexDigits})[lL]?\\b` },
-
-	    // OctalIntegerLiteral
-	    { begin: '\\b0(_*[0-7])*[lL]?\\b' },
-
-	    // BinaryIntegerLiteral
-	    { begin: '\\b0[bB][01](_*[01])*[lL]?\\b' },
-	  ],
-	  relevance: 0
-	};
-
-	/*
-	 Language: Kotlin
-	 Description: Kotlin is an OSS statically typed programming language that targets the JVM, Android, JavaScript and Native.
-	 Author: Sergey Mashkov <cy6erGn0m@gmail.com>
-	 Website: https://kotlinlang.org
-	 Category: common
-	 */
-
-
 	function kotlin(hljs) {
 	  const KEYWORDS = {
 	    keyword:
@@ -25030,10 +25914,30 @@ function requireKotlin () {
 	    ]
 	  };
 
-	  // https://kotlinlang.org/docs/reference/whatsnew11.html#underscores-in-numeric-literals
-	  // According to the doc above, the number mode of kotlin is the same as java 8,
-	  // so the code below is copied from java.js
-	  const KOTLIN_NUMBER_MODE = NUMERIC;
+	  const decimalDigits = '[0-9](_*[0-9])*';
+	  const fractional = `\\.(${decimalDigits})`;
+	  const KOTLIN_NUMBER_MODE = {
+	    scope: 'number',
+	    variants: [
+	      // DecimalFloatingPointLiteral
+	      // including ExponentPart
+	      { match: `(\\b(${decimalDigits})((${fractional})|\\.)?|(${fractional}))` +
+	        `[eE][+-]?(${decimalDigits})[fF]?\\b` },
+	      // excluding ExponentPart
+	      { match: `\\b(${decimalDigits})((${fractional})[fF]?\\b|\\.([fF]\\b)?)` },
+	      { match: `(${fractional})[fF]?\\b` },
+	      { match: `\\b(${decimalDigits})[fF]\\b` },
+
+	      // DecimalIntegerLiteral
+	      { match: /\b(0|[1-9](_*[0-9])*)[uU]?L?\b/ },
+
+	      // HexIntegerLiteral
+	      { match: /\b0[xX]([0-9a-fA-F](_*[0-9a-fA-F])*)[uU]?L?\b/ },
+
+	      // BinaryIntegerLiteral
+	      { match: /\b0[bB][01](_*[01])*[uU]?L?\b/ },
+	    ],
+	  };
 	  const KOTLIN_NESTED_COMMENT = hljs.COMMENT(
 	    '/\\*', '\\*/',
 	    { contains: [ hljs.C_BLOCK_COMMENT_MODE ] }
@@ -25185,13 +26089,70 @@ function requireKotlin () {
 	return kotlin_1;
 }
 
+/**
+ * A CSS escape sequence: a backslash followed either by up to six hex digits
+ * (with an optional single trailing space) or by any one character that is not
+ * a hex digit. Newlines cannot be escaped.
+ *
+ * The hex branches are kept disjoint so the sequence cannot be split more than
+ * one way, which would let the surrounding quantifier backtrack exponentially.
+ * A run of six digits is only taken when a seventh follows, since a hex escape
+ * stops after six; every shorter run has to reach a non-hex character.
+ *
+ * https://www.w3.org/TR/css-syntax-3/#escaping
+ */
+
 var less_1;
 var hasRequiredLess;
 
 function requireLess () {
 	if (hasRequiredLess) return less_1;
 	hasRequiredLess = 1;
+	const ESCAPE_RE = '\\\\(?:'
+	  // The first six hex digits of a longer run; the seventh belongs to the name.
+	  + '[\\da-fA-F]{6}(?=[\\da-fA-F])'
+	  // A complete run of one to six hex digits, optionally followed by one space.
+	  + '|[\\da-fA-F]{1,6}(?![\\da-fA-F]) ?'
+	  // A non-hex escape such as \:; CR and LF cannot follow the backslash.
+	  + '|[^\\da-fA-F\\r\\n]'
+	  + ')';
+
+	/**
+	 * Builds a selector name pattern that also accepts CSS escape sequences, so
+	 * that names such as `.dark\\:hover\\:bg-sky-500` are matched in one piece
+	 * instead of breaking apart at the backslash.
+	 *
+	 * @param {string} first character class the name may begin with
+	 * @param {string} rest character class the remaining characters may use
+	 */
+	const SELECTOR_IDENT_RE = (first, rest) =>
+	  '(?:' + first + '|' + ESCAPE_RE + ')(?:' + rest + '|' + ESCAPE_RE + ')*';
+
+	// Longest first. A shorter alternative wins if it is listed earlier (`s` before `svmin`).
+	const CSS_LENGTH_UNITS = [
+	  'svmin', 'svmax',
+	  'lvmin', 'lvmax',
+	  'dvmin', 'dvmax',
+	  'cqmin', 'cqmax',
+	  'vmin', 'vmax',
+	  'dpcm', 'dppx',
+	  'grad', 'turn',
+	  'svw', 'svh', 'svi', 'svb',
+	  'lvw', 'lvh', 'lvi', 'lvb',
+	  'dvw', 'dvh', 'dvi', 'dvb',
+	  'cqw', 'cqh', 'cqi', 'cqb',
+	  'rem', 'dpi', 'kHz',
+	  'deg', 'rad',
+	  'em', 'ex', 'ch',
+	  'vw', 'vh', 'vi', 'vb',
+	  'cm', 'mm', 'in', 'pt', 'pc', 'px',
+	  'Hz', 'ms',
+	  '%', 's'
+	];
+
 	const MODES = (hljs) => {
+	  const regex = hljs.regex;
+
 	  return {
 	    IMPORTANT: {
 	      scope: 'meta',
@@ -25210,6 +26171,30 @@ function requireLess () {
 	      className: "built_in",
 	      begin: /[\w-]+(?=\()/
 	    },
+	    // url() and Less data-uri() take a quoted string or an unquoted URL token.
+	    // The name is scoped here so it is not eaten before FUNCTION_DISPATCH, and
+	    // the opening parenthesis is consumed but not scoped. Quoted arguments stay
+	    // real strings, including data-uri's two-string form. An unquoted token may
+	    // contain commas (data URLs). A comma does not start a token, so it stays
+	    // plain between data-uri's quoted arguments. The mode also ends at a newline
+	    // so a missing ')' cannot consume the next rule.
+	    URL_FUNCTION: {
+	      begin: [/\b(?:url|data-uri)\b/, /\(/],
+	      beginScope: { 1: 'built_in' },
+	      end: /\)|\n/,
+	      // A missing ')' must not scan into the next rule for a later parenthesis.
+	      endsWithParent: true,
+	      contains: [
+	        hljs.APOS_STRING_MODE,
+	        hljs.QUOTE_STRING_MODE,
+	        {
+	          scope: 'string',
+	          // Do not start on a brace; that belongs to the surrounding rule.
+	          begin: /[^)\s,'"{}]/,
+	          end: /(?=[)\s'"{}])/
+	        }
+	      ]
+	    },
 	    ATTRIBUTE_SELECTOR_MODE: {
 	      scope: 'selector-attr',
 	      begin: /\[/,
@@ -25222,20 +26207,35 @@ function requireLess () {
 	    },
 	    CSS_NUMBER_MODE: {
 	      scope: 'number',
-	      begin: hljs.NUMBER_RE + '(' +
-	        '%|em|ex|ch|rem' +
-	        '|vw|vh|vmin|vmax' +
-	        '|cm|mm|in|pt|pc|px' +
-	        '|deg|grad|rad|turn' +
-	        '|s|ms' +
-	        '|Hz|kHz' +
-	        '|dpi|dpcm|dppx' +
-	        ')?',
+	      begin: regex.concat(
+	        hljs.NUMBER_RE,
+	        regex.optional(regex.either(...CSS_LENGTH_UNITS))
+	      )
+	    },
+	    // Consume identifiers before CSS_NUMBER_MODE can split a digit after '-'.
+	    // preserve-3d / --gray-500 start at a letter; --3d starts at '--', before
+	    // the number rule can match the digit. Forward scan only: no lookbehind
+	    // (v11) and no callback. relevance 0 so idents do not affect autodetection.
+	    CSS_IDENTIFIER: {
+	      match: /[a-zA-Z_][a-zA-Z0-9_-]*|--[0-9][a-zA-Z0-9_-]*/,
 	      relevance: 0
 	    },
 	    CSS_VARIABLE: {
-	      className: "attr",
-	      begin: /--[A-Za-z_][A-Za-z0-9_-]*/
+	      // A dashed identifier can start with another hyphen or a digit after '--'.
+	      scope: "attr",
+	      match: /--[A-Za-z0-9_-]+/
+	    },
+	    // `from` / `to` keyframe selectors (scoped like CSS does it). Only a whole
+	    // word whose next token is `{`, `,`, end of line, or the start of a
+	    // comment. Comment rules already in the grammar consume the comment; do
+	    // not lex it here. Leave `to right`, `@for $i from 1 through 3`, and
+	    // `&-leave-to {}` alone.
+	    KEYFRAME_POSITION: {
+	      match: [
+	        /(?:^|[\s,{}])/,
+	        /(?:from|to)(?=\s*(?:\/\*|\/\/|[{,]|$))/
+	      ],
+	      scope: { 2: "selector-tag" }
 	    }
 	  };
 	};
@@ -25364,10 +26364,78 @@ function requireLess () {
 	  'clipPath'
 	];
 
+	const FONT_FEATURE_AT_RULES = [
+	  'annotation',
+	  'character-variant',
+	  'font-feature-values',
+	  'ornaments',
+	  'styleset',
+	  'stylistic',
+	  'swash'
+	];
+
+	// Keep font names and comments in the header rather than treating them as selectors.
+	const FONT_FEATURE_AT_RULE = (hljs, { lineBounded = false } = {}) => ({
+	  begin: hljs.regex.either(
+	    /@font-feature-values(?=["'])/,
+	    hljs.regex.concat(
+	      /@/,
+	      '(?:' + FONT_FEATURE_AT_RULES.join('|') + ')',
+	      /(?!\s*[:(])(?=[\s{]|\/\*|$)/
+	    )
+	  ),
+	  beginScope: 'keyword',
+	  // Only Stylus uses the newline itself to end an indented header.
+	  end: lineBounded ? /(?=[{;}\r\n]|$)/ : /(?=[{;}])/,
+	  contains: [
+	    hljs.QUOTE_STRING_MODE,
+	    hljs.APOS_STRING_MODE,
+	    hljs.C_BLOCK_COMMENT_MODE,
+	    hljs.C_LINE_COMMENT_MODE
+	  ]
+	});
+
 	const TAGS = [
 	  ...HTML_TAGS,
 	  ...SVG_TAGS,
 	];
+
+	// Root and limit selectors live in the @scope prelude, not in a declaration.
+	const SCOPE_AT_RULE = (hljs, modes, {
+	  lineComments = false,
+	  selectorInterpolation
+	} = {}) => {
+	  const regex = hljs.regex;
+	  const comments = lineComments
+	    ? [ hljs.C_BLOCK_COMMENT_MODE, hljs.C_LINE_COMMENT_MODE ]
+	    : [ hljs.C_BLOCK_COMMENT_MODE ];
+	  const ident = SELECTOR_IDENT_RE('[a-zA-Z_-]', '[a-zA-Z0-9_-]');
+	  const id = SELECTOR_IDENT_RE('[a-zA-Z0-9_-]', '[a-zA-Z0-9_-]');
+	  const selectorGroup = {
+	    begin: /\(/,
+	    end: /\)/,
+	    contains: [
+	      ...comments,
+	      modes.ATTRIBUTE_SELECTOR_MODE,
+	      ...(selectorInterpolation ? [selectorInterpolation] : []),
+	      { match: regex.concat(/\./, ident), scope: 'selector-class' },
+	      { match: regex.concat(/#/, id), scope: 'selector-id' },
+	      {
+	        match: regex.concat(/::?/, '(?:' + PSEUDO_SELECTORS.join('|') + ')', /(?![\w-])/),
+	        scope: 'selector-pseudo'
+	      },
+	      'self'
+	    ]
+	  };
+	  return {
+	    // Less may use this name for a variable, a ruleset call, or a map lookup.
+	    begin: /@scope(?!\s*(?::|\[|\(\s*\)))(?=[\s({]|\/\*|$)/,
+	    beginScope: 'keyword',
+	    end: /(?=[{};])/,
+	    keywords: { $pattern: /[a-z-]+/, keyword: 'to' },
+	    contains: [ ...comments, selectorGroup ]
+	  };
+	};
 
 	// Sorting, then reversing makes sure longer attributes/elements like
 	// `font-weight` are matched fully instead of getting false positives on say `font`
@@ -25383,6 +26451,7 @@ function requireLess () {
 	  'device-height',
 	  'device-width',
 	  'display-mode',
+	  'dynamic-range',
 	  'forced-colors',
 	  'grid',
 	  'height',
@@ -25395,12 +26464,14 @@ function requireLess () {
 	  'pointer',
 	  'prefers-color-scheme',
 	  'prefers-contrast',
+	  'prefers-reduced-data',
 	  'prefers-reduced-motion',
 	  'prefers-reduced-transparency',
 	  'resolution',
 	  'scan',
 	  'scripting',
 	  'update',
+	  'video-dynamic-range',
 	  'width',
 	  // TODO: find a better solution?
 	  'min-width',
@@ -25472,8 +26543,17 @@ function requireLess () {
 	  'where' // where()
 	].sort().reverse();
 
+	const DETAIL_AND_FORM_CONTROL_PSEUDO_ELEMENTS = [
+	  'checkmark',
+	  'details-content',
+	  'file-selector-button',
+	  'picker',
+	  'picker-icon'
+	];
+
 	// https://developer.mozilla.org/en-US/docs/Web/CSS/Pseudo-elements
 	const PSEUDO_ELEMENTS = [
+	  ...DETAIL_AND_FORM_CONTROL_PSEUDO_ELEMENTS,
 	  'after',
 	  'backdrop',
 	  'before',
@@ -25482,12 +26562,21 @@ function requireLess () {
 	  'first-letter',
 	  'first-line',
 	  'grammar-error',
+	  'highlight',
 	  'marker',
 	  'part',
 	  'placeholder',
+	  'search-text',
 	  'selection',
 	  'slotted',
-	  'spelling-error'
+	  'spelling-error',
+	  'target-text',
+	  'view-transition',
+	  'view-transition-group',
+	  'view-transition-group-children',
+	  'view-transition-image-pair',
+	  'view-transition-old',
+	  'view-transition-new',
 	].sort().reverse();
 
 	const ATTRIBUTES = [
@@ -25498,6 +26587,7 @@ function requireLess () {
 	  'alignment-baseline',
 	  'all',
 	  'anchor-name',
+	  'anchor-scope',
 	  'animation',
 	  'animation-composition',
 	  'animation-delay',
@@ -25870,6 +26960,10 @@ function requireLess () {
 	  'pointer-events',
 	  'position',
 	  'position-anchor',
+	  'position-area',
+	  'position-try',
+	  'position-try-fallbacks',
+	  'position-try-order',
 	  'position-visibility',
 	  'print-color-adjust',
 	  'quotes',
@@ -25988,7 +27082,10 @@ function requireLess () {
 	  'view-timeline-axis',
 	  'view-timeline-inset',
 	  'view-timeline-name',
+	  'view-transition-class',
+	  'view-transition-group',
 	  'view-transition-name',
+	  'view-transition-scope',
 	  'visibility',
 	  'voice-balance',
 	  'voice-duration',
@@ -26013,6 +27110,53 @@ function requireLess () {
 	  'zoom'
 	].sort().reverse();
 
+	const COUNTER_STYLE_DESCRIPTORS = [
+	  'additive-symbols', 'fallback', 'negative', 'pad', 'prefix',
+	  'range', 'speak-as', 'suffix', 'symbols', 'system'
+	];
+
+	const COUNTER_STYLE_AT_RULE = (hljs, modes, { lineComments = false } = {}) => {
+	  const regex = hljs.regex;
+	  const comments = lineComments
+	    ? [ hljs.C_BLOCK_COMMENT_MODE, hljs.C_LINE_COMMENT_MODE ]
+	    : [ hljs.C_BLOCK_COMMENT_MODE ];
+	  const trivia = /(?:[\t\n\f\r ]|\/\*(?:[^*]|\*(?!\/))*\*\/)/;
+	  const ident = SELECTOR_IDENT_RE('[a-zA-Z_\\u0080-\\uffff-]', '[a-zA-Z0-9_\\u0080-\\uffff-]');
+	  const values = [
+	    ...comments,
+	    hljs.QUOTE_STRING_MODE,
+	    hljs.APOS_STRING_MODE,
+	    modes.CSS_NUMBER_MODE,
+	    modes.FUNCTION_DISPATCH
+	  ];
+	  const parameters = {
+	    begin: /\(/,
+	    end: /\)/,
+	    contains: [ ...values, 'self' ]
+	  };
+	  return {
+	    begin: regex.concat(
+	      /@counter-style/,
+	      regex.lookahead(regex.concat(trivia, '+', ident, trivia, '*', /\{/))
+	    ),
+	    beginScope: 'keyword',
+	    end: /\}/,
+	    contains: [
+	      ...comments,
+	      {
+	        begin: [
+	          /(?:^|[\s;{])/,
+	          regex.either(...COUNTER_STYLE_DESCRIPTORS),
+	          regex.lookahead(regex.concat(trivia, '*', /:/))
+	        ],
+	        beginScope: { 2: 'attribute' },
+	        end: /(?=[;}])/,
+	        contains: [ ...values, parameters ]
+	      }
+	    ]
+	  };
+	};
+
 	// some grammars use them all as a single group
 	const PSEUDO_SELECTORS = PSEUDO_CLASSES.concat(PSEUDO_ELEMENTS).sort().reverse();
 
@@ -26033,6 +27177,9 @@ function requireLess () {
 	  const AT_MODIFIERS = "and or not only";
 	  const IDENT_RE = '[\\w-]+'; // yes, Less identifiers may begin with a digit
 	  const INTERP_IDENT_RE = '(' + IDENT_RE + '|@\\{' + IDENT_RE + '\\})';
+	  // as INTERP_IDENT_RE, but class and id names may also carry CSS escapes
+	  const INTERP_SELECTOR_RE = '(' + SELECTOR_IDENT_RE('[\\w-]', '[\\w-]')
+	    + '|@\\{' + IDENT_RE + '\\})';
 
 	  /* Generic Modes */
 
@@ -26076,14 +27223,7 @@ function requireLess () {
 	    STRING_MODE("'"),
 	    STRING_MODE('"'),
 	    modes.CSS_NUMBER_MODE, // fixme: it does not include dot for numbers like .5em :(
-	    {
-	      begin: '(url|data-uri)\\(',
-	      starts: {
-	        className: 'string',
-	        end: '[\\)\\n]',
-	        excludeEnd: true
-	      }
-	    },
+	    modes.URL_FUNCTION,
 	    modes.UNICODE_RANGE,
 	    modes.HEXCOLOR,
 	    PARENS_MODE,
@@ -26102,7 +27242,17 @@ function requireLess () {
 	    modes.FUNCTION_DISPATCH
 	  );
 
-	  const VALUE_WITH_RULESETS = VALUE_MODES.concat({
+	  // Registered property descriptors are not ordinary Less rule names.
+	  RULES.push({
+	    begin: /@property(?=\s+--)/,
+	    beginScope: 'keyword',
+	    end: /\}/,
+	    contains: VALUE_MODES
+	  });
+
+	  // variable values and mixin call args (not @media): let identifiers win
+	  // over the number mode, e.g. the `preserve-3d` in `@x: preserve-3d;`
+	  const VALUE_WITH_RULESETS = VALUE_MODES.concat(modes.CSS_IDENTIFIER, {
 	    begin: /\{/,
 	    end: /\}/,
 	    contains: RULES
@@ -26114,15 +27264,47 @@ function requireLess () {
 	    contains: [ { beginKeywords: 'and not' } ].concat(VALUE_MODES) // using this form to override VALUE’s 'function' match
 	  };
 
+	  RULES.push(SCOPE_AT_RULE(hljs, modes, {
+	    lineComments: true,
+	    selectorInterpolation: {
+	      match: '@\\{' + IDENT_RE + '\\}',
+	      scope: 'variable'
+	    }
+	  }));
+
+	  // Property values open PARENS_MODE for function args. That mode is shared
+	  // with @media via VALUE_MODES, so use a separate paren mode here and do not
+	  // add CSS_IDENTIFIER to media, selectors, or other VALUE_MODES consumers.
+	  const PROPERTY_VALUE_PARENS = {
+	    begin: /\(/,
+	    end: /\)/,
+	    keywords: AT_KEYWORDS,
+	    relevance: 0
+	  };
+	  const PROPERTY_VALUE_MODES = VALUE_MODES.map((mode) =>
+	    mode === PARENS_MODE ? PROPERTY_VALUE_PARENS : mode
+	  );
+	  PROPERTY_VALUE_MODES.push(modes.CSS_IDENTIFIER);
+	  PROPERTY_VALUE_PARENS.contains = PROPERTY_VALUE_MODES;
+
+	  RULES.push(COUNTER_STYLE_AT_RULE(hljs, modes, { lineComments: true }));
+
 	  /* Rule-Level Modes */
 
 	  const RULE_MODE = {
 	    begin: INTERP_IDENT_RE + '\\s*:',
 	    returnBegin: true,
 	    end: /[;}]/,
-	    relevance: 0,
 	    contains: [
 	      { begin: /-(webkit|moz|ms|o)-/ },
+	      {
+	        scope: 'attr',
+	        begin: hljs.regex.concat(modes.CSS_VARIABLE.match, /(?=\s*:)/),
+	        starts: {
+	          endsWithParent: true,
+	          contains: PROPERTY_VALUE_MODES
+	        }
+	      },
 	      modes.CSS_VARIABLE,
 	      {
 	        className: 'attribute',
@@ -26132,7 +27314,7 @@ function requireLess () {
 	          endsWithParent: true,
 	          illegal: '[<=$]',
 	          relevance: 0,
-	          contains: VALUE_MODES
+	          contains: PROPERTY_VALUE_MODES
 	        }
 	      }
 	    ]
@@ -26140,7 +27322,9 @@ function requireLess () {
 
 	  const AT_RULE_MODE = {
 	    className: 'keyword',
-	    begin: '@(import|media|charset|font-face|(-[a-z]+-)?keyframes|supports|document|namespace|page|viewport|host)\\b',
+	    // Match @layer directives, excluding Less variable declarations
+	    // (@layer: ...) and detached ruleset calls (@layer()).
+	    begin: '@(import|media|charset|font-face|(-[a-z]+-)?keyframes|supports|document|namespace|page|viewport|host|layer(?!\\s*[:(])(?=[\\s;{]|/\\*|$))\\b',
 	    starts: {
 	      end: '[;{}]',
 	      keywords: AT_KEYWORDS,
@@ -26202,8 +27386,8 @@ function requireLess () {
 	      },
 	      modes.CSS_NUMBER_MODE,
 	      IDENT_MODE('selector-tag', INTERP_IDENT_RE, 0),
-	      IDENT_MODE('selector-id', '#' + INTERP_IDENT_RE),
-	      IDENT_MODE('selector-class', '\\.' + INTERP_IDENT_RE, 0),
+	      IDENT_MODE('selector-id', '#' + INTERP_SELECTOR_RE),
+	      IDENT_MODE('selector-class', '\\.' + INTERP_SELECTOR_RE, 0),
 	      IDENT_MODE('selector-tag', '&', 0),
 	      modes.ATTRIBUTE_SELECTOR_MODE,
 	      {
@@ -26235,6 +27419,7 @@ function requireLess () {
 	    hljs.C_LINE_COMMENT_MODE,
 	    hljs.C_BLOCK_COMMENT_MODE,
 	    AT_RULE_MODE,
+	    FONT_FEATURE_AT_RULE(hljs),
 	    VAR_RULE_MODE,
 	    PSEUDO_SELECTOR_MODE,
 	    RULE_MODE,
@@ -26714,7 +27899,7 @@ function requirePerl () {
 	  };
 	  const ATTR = {
 	    scope: 'attr',
-	    match: /\s+:\s*\w+(\s*\(.*?\))?/,
+	    match: /\s:\s*\w+(\s*\(.*?\))?/,
 	  };
 	  const VAR = {
 	    scope: 'variable',
@@ -26860,7 +28045,7 @@ function requirePerl () {
 	          relevance: 0
 	        },
 	        {
-	          begin: '-?\\w+\\s*=>',
+	          begin: '-?\\b\\w+\\s*=>',
 	          relevance: 0
 	        }
 	      ]
@@ -26906,9 +28091,9 @@ function requirePerl () {
 	      ]
 	    },
 	    {
-	      className: 'function',
+	      scope: 'function',
 	      beginKeywords: 'sub method',
-	      end: '(\\s*\\(.*?\\))?[;{]',
+	      end: /(?:\([^()\n]*\))?[;{]/,
 	      excludeEnd: true,
 	      relevance: 5,
 	      contains: [ hljs.TITLE_MODE, ATTR ]
@@ -27259,6 +28444,11 @@ function requirePhp () {
 	    scope: 'variable',
 	    match: '\\$+' + IDENT_RE,
 	  };
+	  // One-line comments end at the closing tag as well as at the end of the
+	  // line, so `// ... ?>` must not swallow the tag.
+	  const LINE_COMMENT_END = /$|(?=\?>)/;
+	  const C_LINE_COMMENT_MODE = hljs.COMMENT('//', LINE_COMMENT_END);
+	  const HASH_COMMENT_MODE = hljs.COMMENT('#', LINE_COMMENT_END);
 	  const PREPROCESSOR = {
 	    scope: "meta",
 	    variants: [
@@ -27644,8 +28834,8 @@ function requirePhp () {
 	      VARIABLE,
 	      LEFT_AND_RIGHT_SIDE_OF_DOUBLE_COLON,
 	      hljs.C_BLOCK_COMMENT_MODE,
-	      hljs.C_LINE_COMMENT_MODE,
-	      hljs.HASH_COMMENT_MODE,
+	      C_LINE_COMMENT_MODE,
+	      HASH_COMMENT_MODE,
 	      STRING,
 	      NUMBER,
 	      CONSTRUCTOR_CALL,
@@ -27670,8 +28860,8 @@ function requirePhp () {
 	    NAMED_ARGUMENT,
 	    LEFT_AND_RIGHT_SIDE_OF_DOUBLE_COLON,
 	    hljs.C_BLOCK_COMMENT_MODE,
-	    hljs.C_LINE_COMMENT_MODE,
-	    hljs.HASH_COMMENT_MODE,
+	    C_LINE_COMMENT_MODE,
+	    HASH_COMMENT_MODE,
 	    STRING,
 	    NUMBER,
 	    CONSTRUCTOR_CALL,
@@ -27726,8 +28916,8 @@ function requirePhp () {
 	    keywords: KEYWORDS,
 	    contains: [
 	      ATTRIBUTES,
-	      hljs.HASH_COMMENT_MODE,
-	      hljs.COMMENT('//', '$'),
+	      HASH_COMMENT_MODE,
+	      C_LINE_COMMENT_MODE,
 	      hljs.COMMENT(
 	        '/\\*',
 	        '\\*/',
@@ -27800,8 +28990,8 @@ function requirePhp () {
 	              VARIABLE,
 	              LEFT_AND_RIGHT_SIDE_OF_DOUBLE_COLON,
 	              hljs.C_BLOCK_COMMENT_MODE,
-	              hljs.C_LINE_COMMENT_MODE,
-	              hljs.HASH_COMMENT_MODE,
+	              C_LINE_COMMENT_MODE,
+	              HASH_COMMENT_MODE,
 	              STRING,
 	              NUMBER
 	            ]
@@ -27896,6 +29086,13 @@ function requirePhpTemplate () {
 	            end: '\\*/',
 	            skip: true
 	          },
+	          // a line comment ends at the closing tag too, so quotes inside it
+	          // must not open a skipped string that swallows the `?>`
+	          {
+	            begin: /\/\/|#(?!\[)/,
+	            end: /$|(?=\?>)/,
+	            skip: true
+	          },
 	          {
 	            begin: 'b"',
 	            end: '"',
@@ -27972,6 +29169,15 @@ function requirePython () {
 	function python(hljs) {
 	  const regex = hljs.regex;
 	  const IDENT_RE = /[\p{XID_Start}_]\p{XID_Continue}*/u;
+	  const MODULE_PATH = regex.concat(IDENT_RE, '(?:', /[ \t]*\.[ \t]*/, IDENT_RE, ')*');
+	  const IMPORT_FROM = regex.concat(
+	    /[ \t]*/,
+	    regex.either(
+	      regex.concat(/(?:\.[ \t]*)*/, MODULE_PATH, /[ \t]+/),
+	      /(?:\.[ \t]*)+/
+	    ),
+	    /import\b/
+	  );
 	  const RESERVED_WORDS = [
 	    'and',
 	    'as',
@@ -28123,8 +29329,16 @@ function requirePython () {
 	  };
 
 	  const PROMPT = {
-	    className: 'meta',
-	    begin: /^(>>>|\.\.\.) /
+	    variants: [
+	      {
+	        match: [/^[ \t]{0,40}/, />>> /],
+	        scope: { 2: 'meta' }
+	      },
+	      {
+	        match: /^\.\.\. /,
+	        scope: 'meta'
+	      }
+	    ]
 	  };
 
 	  const SUBST = {
@@ -28135,9 +29349,51 @@ function requirePython () {
 	    illegal: /#/
 	  };
 
+	  // format spec after ':' in a replacement field, may hold nested fields
+	  const FORMAT_SPEC = {
+	    begin: /:/,
+	    end: /(?=\})/,
+	    contains: []
+	  };
+
+	  // dict or set literal inside an expression, not a replacement field
+	  const BRACES = {
+	    begin: /\{/,
+	    end: /\}/,
+	    keywords: KEYWORDS,
+	    contains: []
+	  };
+
+	  // calls, grouping, slices, and subscripts. A ':' inside these is not a
+	  // format spec (walrus, lambda, slice).
+	  const PARENS = {
+	    begin: /\(/,
+	    end: /\)/,
+	    keywords: KEYWORDS,
+	    contains: []
+	  };
+	  const BRACKETS = {
+	    begin: /\[/,
+	    end: /\]/,
+	    keywords: KEYWORDS,
+	    contains: []
+	  };
+
 	  const LITERAL_BRACKET = {
 	    begin: /\{\{/,
 	    relevance: 0
+	  };
+
+	  // a backslash never escapes `{` in f-strings and t-strings: in `rf"\{x}"`
+	  // (or `f"\{x}"`) the brace still opens a replacement field
+	  const FSTRING_ESCAPE = {
+	    begin: /\\[^{]/
+	  };
+
+	  // `\N{NAME}` is a named Unicode escape, not a replacement field
+	  // (non-raw strings only)
+	  const NAMED_UNICODE_ESCAPE = {
+	    begin: /\\N\{[^{}\n]*\}/
 	  };
 
 	  const STRING = {
@@ -28163,20 +29419,42 @@ function requirePython () {
 	        relevance: 10
 	      },
 	      {
-	        begin: /([fFtT][rR]|[rR][fFtT]|[fFtT])'''/,
+	        begin: /[fFtT]'''/,
 	        end: /'''/,
 	        contains: [
-	          hljs.BACKSLASH_ESCAPE,
+	          NAMED_UNICODE_ESCAPE,
+	          FSTRING_ESCAPE,
 	          PROMPT,
 	          LITERAL_BRACKET,
 	          SUBST
 	        ]
 	      },
 	      {
-	        begin: /([fFtT][rR]|[rR][fFtT]|[fFtT])"""/,
+	        begin: /[fFtT]"""/,
 	        end: /"""/,
 	        contains: [
-	          hljs.BACKSLASH_ESCAPE,
+	          NAMED_UNICODE_ESCAPE,
+	          FSTRING_ESCAPE,
+	          PROMPT,
+	          LITERAL_BRACKET,
+	          SUBST
+	        ]
+	      },
+	      {
+	        begin: /([fFtT][rR]|[rR][fFtT])'''/,
+	        end: /'''/,
+	        contains: [
+	          FSTRING_ESCAPE,
+	          PROMPT,
+	          LITERAL_BRACKET,
+	          SUBST
+	        ]
+	      },
+	      {
+	        begin: /([fFtT][rR]|[rR][fFtT])"""/,
+	        end: /"""/,
+	        contains: [
+	          FSTRING_ESCAPE,
 	          PROMPT,
 	          LITERAL_BRACKET,
 	          SUBST
@@ -28201,19 +29479,39 @@ function requirePython () {
 	        end: /"/
 	      },
 	      {
-	        begin: /([fFtT][rR]|[rR][fFtT]|[fFtT])'/,
+	        begin: /[fFtT]'/,
 	        end: /'/,
 	        contains: [
-	          hljs.BACKSLASH_ESCAPE,
+	          NAMED_UNICODE_ESCAPE,
+	          FSTRING_ESCAPE,
 	          LITERAL_BRACKET,
 	          SUBST
 	        ]
 	      },
 	      {
-	        begin: /([fFtT][rR]|[rR][fFtT]|[fFtT])"/,
+	        begin: /[fFtT]"/,
 	        end: /"/,
 	        contains: [
-	          hljs.BACKSLASH_ESCAPE,
+	          NAMED_UNICODE_ESCAPE,
+	          FSTRING_ESCAPE,
+	          LITERAL_BRACKET,
+	          SUBST
+	        ]
+	      },
+	      {
+	        begin: /([fFtT][rR]|[rR][fFtT])'/,
+	        end: /'/,
+	        contains: [
+	          FSTRING_ESCAPE,
+	          LITERAL_BRACKET,
+	          SUBST
+	        ]
+	      },
+	      {
+	        begin: /([fFtT][rR]|[rR][fFtT])"/,
+	        end: /"/,
+	        contains: [
+	          FSTRING_ESCAPE,
 	          LITERAL_BRACKET,
 	          SUBST
 	        ]
@@ -28321,7 +29619,15 @@ function requirePython () {
 	      }
 	    ]
 	  };
+	  FORMAT_SPEC.contains = [ SUBST, NUMBER ];
+	  PARENS.contains = [ 'self', BRACKETS, BRACES, STRING, NUMBER, PROMPT ];
+	  BRACKETS.contains = [ 'self', PARENS, BRACES, STRING, NUMBER, PROMPT ];
+	  BRACES.contains = [ 'self', PARENS, BRACKETS, STRING, NUMBER, PROMPT ];
 	  SUBST.contains = [
+	    FORMAT_SPEC,
+	    PARENS,
+	    BRACKETS,
+	    BRACES,
 	    STRING,
 	    NUMBER,
 	    PROMPT
@@ -28352,6 +29658,37 @@ function requirePython () {
 	        relevance: 0
 	      },
 	      { match: /\bor\b/, scope: "keyword" },
+	      {
+	        // Only enter import mode for `from` followed by a module and `import`.
+	        // Leave `yield from` and `raise ... from` in expression mode.
+	        begin: regex.either(
+	          /\bimport\b/,
+	          regex.concat(/\bfrom\b/, regex.lookahead(IMPORT_FROM))
+	        ),
+	        end: /$/,
+	        keywords: "from import as",
+	        contains: [ hljs.HASH_COMMENT_MODE ]
+	      },
+	      {
+	        match: [
+	          /\./,
+	          IDENT_RE,
+	          /(?=\s*\()/
+	        ],
+	        scope: {
+	          2: "title.function.invoke"
+	        }
+	      },
+	      {
+	        match: [
+	          /\./,
+	          IDENT_RE,
+	          /(?!\s*[\(\[])/
+	        ],
+	        scope: {
+	          2: "property"
+	        }
+	      },
 	      STRING,
 	      COMMENT_TYPE,
 	      hljs.HASH_COMMENT_MODE,
@@ -28560,7 +29897,7 @@ function requireR () {
 	                scope: 'variable',
 	                variants: [
 	                  { match: IDENT_RE },
-	                  { match: /`(?:\\.|[^`\\])+`/ }
+	                  { match: /`(?:\\.|[^`\\]){1,1024}`/ }
 	                ],
 	                endsParent: true
 	              }
@@ -28746,6 +30083,10 @@ function requireRust () {
 	      IDENT_RE,
 	      regex.lookahead(/\s*\(/))
 	  };
+	  const META_COMMENT = [
+	    hljs.C_LINE_COMMENT_MODE,
+	    hljs.COMMENT('/\\*', '\\*/', { contains: [ 'self' ] })
+	  ];
 	  const NUMBER_SUFFIX = '([ui](8|16|32|64|128|size)|f(16|32|64|128))\?';
 	  const KEYWORDS = [
 	    "abstract",
@@ -28878,6 +30219,26 @@ function requireRust () {
 	    "assert_ne!",
 	    "debug_assert_ne!"
 	  ];
+	  const QUOTE_STRING = hljs.inherit(hljs.QUOTE_STRING_MODE, {
+	    begin: /b?"/,
+	    illegal: null
+	  });
+	  const RAW_STRING = hljs.END_SAME_AS_BEGIN({
+	    scope: 'string',
+	    begin: /b?r(#{0,255})"/,
+	    end: /"(#{0,255})/
+	  });
+	  const CHARACTER = {
+	    scope: 'string',
+	    begin: /b?'/,
+	    end: /'/,
+	    contains: [
+	      {
+	        scope: "char.escape",
+	        match: /\\('|"|\\|\w|x\w{2}|u\w{4}|U\w{8})/
+	      }
+	    ]
+	  };
 	  const TYPES = [
 	    "i8",
 	    "i16",
@@ -28918,31 +30279,14 @@ function requireRust () {
 	    contains: [
 	      hljs.C_LINE_COMMENT_MODE,
 	      hljs.COMMENT('/\\*', '\\*/', { contains: [ 'self' ] }),
-	      hljs.inherit(hljs.QUOTE_STRING_MODE, {
-	        begin: /b?"/,
-	        illegal: null
-	      }),
+	      QUOTE_STRING,
 	      {
 	        scope: 'symbol',
 	        // negative lookahead to avoid matching `'`
 	        begin: /'[a-zA-Z_][a-zA-Z0-9_]*(?!')/
 	      },
-	      {
-	        scope: 'string',
-	        variants: [
-	          { begin: /b?r(#*)"(.|\n)*?"\1(?!#)/ },
-	          {
-	            begin: /b?'/,
-	            end: /'/,
-	            contains: [
-	              {
-	                scope: "char.escape",
-	                match: /\\('|"|\\|\w|x\w{2}|u\w{4}|U\w{8})/
-	              }
-	            ]
-	          }
-	        ]
-	      },
+	      RAW_STRING,
+	      CHARACTER,
 	      {
 	        scope: 'number',
 	        variants: [
@@ -28981,12 +30325,31 @@ function requireRust () {
 	        begin: '#!?\\[',
 	        end: '\\]',
 	        contains: [
+	          ...META_COMMENT,
+	          QUOTE_STRING,
+	          RAW_STRING,
+	          CHARACTER,
 	          {
-	            scope: 'string',
-	            begin: /"/,
-	            end: /"/,
+	            variants: [
+	              {
+	                begin: /\(/,
+	                end: /\)/
+	              },
+	              {
+	                begin: /\[/,
+	                end: /\]/
+	              },
+	              {
+	                begin: /\{/,
+	                end: /\}/
+	              }
+	            ],
 	            contains: [
-	              hljs.BACKSLASH_ESCAPE
+	              'self',
+	              ...META_COMMENT,
+	              QUOTE_STRING,
+	              RAW_STRING,
+	              CHARACTER
 	            ]
 	          }
 	        ]
@@ -29062,13 +30425,70 @@ function requireRust () {
 	return rust_1;
 }
 
+/**
+ * A CSS escape sequence: a backslash followed either by up to six hex digits
+ * (with an optional single trailing space) or by any one character that is not
+ * a hex digit. Newlines cannot be escaped.
+ *
+ * The hex branches are kept disjoint so the sequence cannot be split more than
+ * one way, which would let the surrounding quantifier backtrack exponentially.
+ * A run of six digits is only taken when a seventh follows, since a hex escape
+ * stops after six; every shorter run has to reach a non-hex character.
+ *
+ * https://www.w3.org/TR/css-syntax-3/#escaping
+ */
+
 var scss_1;
 var hasRequiredScss;
 
 function requireScss () {
 	if (hasRequiredScss) return scss_1;
 	hasRequiredScss = 1;
+	const ESCAPE_RE = '\\\\(?:'
+	  // The first six hex digits of a longer run; the seventh belongs to the name.
+	  + '[\\da-fA-F]{6}(?=[\\da-fA-F])'
+	  // A complete run of one to six hex digits, optionally followed by one space.
+	  + '|[\\da-fA-F]{1,6}(?![\\da-fA-F]) ?'
+	  // A non-hex escape such as \:; CR and LF cannot follow the backslash.
+	  + '|[^\\da-fA-F\\r\\n]'
+	  + ')';
+
+	/**
+	 * Builds a selector name pattern that also accepts CSS escape sequences, so
+	 * that names such as `.dark\\:hover\\:bg-sky-500` are matched in one piece
+	 * instead of breaking apart at the backslash.
+	 *
+	 * @param {string} first character class the name may begin with
+	 * @param {string} rest character class the remaining characters may use
+	 */
+	const SELECTOR_IDENT_RE = (first, rest) =>
+	  '(?:' + first + '|' + ESCAPE_RE + ')(?:' + rest + '|' + ESCAPE_RE + ')*';
+
+	// Longest first. A shorter alternative wins if it is listed earlier (`s` before `svmin`).
+	const CSS_LENGTH_UNITS = [
+	  'svmin', 'svmax',
+	  'lvmin', 'lvmax',
+	  'dvmin', 'dvmax',
+	  'cqmin', 'cqmax',
+	  'vmin', 'vmax',
+	  'dpcm', 'dppx',
+	  'grad', 'turn',
+	  'svw', 'svh', 'svi', 'svb',
+	  'lvw', 'lvh', 'lvi', 'lvb',
+	  'dvw', 'dvh', 'dvi', 'dvb',
+	  'cqw', 'cqh', 'cqi', 'cqb',
+	  'rem', 'dpi', 'kHz',
+	  'deg', 'rad',
+	  'em', 'ex', 'ch',
+	  'vw', 'vh', 'vi', 'vb',
+	  'cm', 'mm', 'in', 'pt', 'pc', 'px',
+	  'Hz', 'ms',
+	  '%', 's'
+	];
+
 	const MODES = (hljs) => {
+	  const regex = hljs.regex;
+
 	  return {
 	    IMPORTANT: {
 	      scope: 'meta',
@@ -29087,6 +30507,30 @@ function requireScss () {
 	      className: "built_in",
 	      begin: /[\w-]+(?=\()/
 	    },
+	    // url() and Less data-uri() take a quoted string or an unquoted URL token.
+	    // The name is scoped here so it is not eaten before FUNCTION_DISPATCH, and
+	    // the opening parenthesis is consumed but not scoped. Quoted arguments stay
+	    // real strings, including data-uri's two-string form. An unquoted token may
+	    // contain commas (data URLs). A comma does not start a token, so it stays
+	    // plain between data-uri's quoted arguments. The mode also ends at a newline
+	    // so a missing ')' cannot consume the next rule.
+	    URL_FUNCTION: {
+	      begin: [/\b(?:url|data-uri)\b/, /\(/],
+	      beginScope: { 1: 'built_in' },
+	      end: /\)|\n/,
+	      // A missing ')' must not scan into the next rule for a later parenthesis.
+	      endsWithParent: true,
+	      contains: [
+	        hljs.APOS_STRING_MODE,
+	        hljs.QUOTE_STRING_MODE,
+	        {
+	          scope: 'string',
+	          // Do not start on a brace; that belongs to the surrounding rule.
+	          begin: /[^)\s,'"{}]/,
+	          end: /(?=[)\s'"{}])/
+	        }
+	      ]
+	    },
 	    ATTRIBUTE_SELECTOR_MODE: {
 	      scope: 'selector-attr',
 	      begin: /\[/,
@@ -29099,20 +30543,35 @@ function requireScss () {
 	    },
 	    CSS_NUMBER_MODE: {
 	      scope: 'number',
-	      begin: hljs.NUMBER_RE + '(' +
-	        '%|em|ex|ch|rem' +
-	        '|vw|vh|vmin|vmax' +
-	        '|cm|mm|in|pt|pc|px' +
-	        '|deg|grad|rad|turn' +
-	        '|s|ms' +
-	        '|Hz|kHz' +
-	        '|dpi|dpcm|dppx' +
-	        ')?',
+	      begin: regex.concat(
+	        hljs.NUMBER_RE,
+	        regex.optional(regex.either(...CSS_LENGTH_UNITS))
+	      )
+	    },
+	    // Consume identifiers before CSS_NUMBER_MODE can split a digit after '-'.
+	    // preserve-3d / --gray-500 start at a letter; --3d starts at '--', before
+	    // the number rule can match the digit. Forward scan only: no lookbehind
+	    // (v11) and no callback. relevance 0 so idents do not affect autodetection.
+	    CSS_IDENTIFIER: {
+	      match: /[a-zA-Z_][a-zA-Z0-9_-]*|--[0-9][a-zA-Z0-9_-]*/,
 	      relevance: 0
 	    },
 	    CSS_VARIABLE: {
-	      className: "attr",
-	      begin: /--[A-Za-z_][A-Za-z0-9_-]*/
+	      // A dashed identifier can start with another hyphen or a digit after '--'.
+	      scope: "attr",
+	      match: /--[A-Za-z0-9_-]+/
+	    },
+	    // `from` / `to` keyframe selectors (scoped like CSS does it). Only a whole
+	    // word whose next token is `{`, `,`, end of line, or the start of a
+	    // comment. Comment rules already in the grammar consume the comment; do
+	    // not lex it here. Leave `to right`, `@for $i from 1 through 3`, and
+	    // `&-leave-to {}` alone.
+	    KEYFRAME_POSITION: {
+	      match: [
+	        /(?:^|[\s,{}])/,
+	        /(?:from|to)(?=\s*(?:\/\*|\/\/|[{,]|$))/
+	      ],
+	      scope: { 2: "selector-tag" }
 	    }
 	  };
 	};
@@ -29246,6 +30705,43 @@ function requireScss () {
 	  ...SVG_TAGS,
 	];
 
+	// Root and limit selectors live in the @scope prelude, not in a declaration.
+	const SCOPE_AT_RULE = (hljs, modes, {
+	  lineComments = false,
+	  selectorInterpolation
+	} = {}) => {
+	  const regex = hljs.regex;
+	  const comments = lineComments
+	    ? [ hljs.C_BLOCK_COMMENT_MODE, hljs.C_LINE_COMMENT_MODE ]
+	    : [ hljs.C_BLOCK_COMMENT_MODE ];
+	  const ident = SELECTOR_IDENT_RE('[a-zA-Z_-]', '[a-zA-Z0-9_-]');
+	  const id = SELECTOR_IDENT_RE('[a-zA-Z0-9_-]', '[a-zA-Z0-9_-]');
+	  const selectorGroup = {
+	    begin: /\(/,
+	    end: /\)/,
+	    contains: [
+	      ...comments,
+	      modes.ATTRIBUTE_SELECTOR_MODE,
+	      ...(selectorInterpolation ? [selectorInterpolation] : []),
+	      { match: regex.concat(/\./, ident), scope: 'selector-class' },
+	      { match: regex.concat(/#/, id), scope: 'selector-id' },
+	      {
+	        match: regex.concat(/::?/, '(?:' + PSEUDO_SELECTORS.join('|') + ')', /(?![\w-])/),
+	        scope: 'selector-pseudo'
+	      },
+	      'self'
+	    ]
+	  };
+	  return {
+	    // Less may use this name for a variable, a ruleset call, or a map lookup.
+	    begin: /@scope(?!\s*(?::|\[|\(\s*\)))(?=[\s({]|\/\*|$)/,
+	    beginScope: 'keyword',
+	    end: /(?=[{};])/,
+	    keywords: { $pattern: /[a-z-]+/, keyword: 'to' },
+	    contains: [ ...comments, selectorGroup ]
+	  };
+	};
+
 	// Sorting, then reversing makes sure longer attributes/elements like
 	// `font-weight` are matched fully instead of getting false positives on say `font`
 
@@ -29260,6 +30756,7 @@ function requireScss () {
 	  'device-height',
 	  'device-width',
 	  'display-mode',
+	  'dynamic-range',
 	  'forced-colors',
 	  'grid',
 	  'height',
@@ -29272,12 +30769,14 @@ function requireScss () {
 	  'pointer',
 	  'prefers-color-scheme',
 	  'prefers-contrast',
+	  'prefers-reduced-data',
 	  'prefers-reduced-motion',
 	  'prefers-reduced-transparency',
 	  'resolution',
 	  'scan',
 	  'scripting',
 	  'update',
+	  'video-dynamic-range',
 	  'width',
 	  // TODO: find a better solution?
 	  'min-width',
@@ -29349,8 +30848,17 @@ function requireScss () {
 	  'where' // where()
 	].sort().reverse();
 
+	const DETAIL_AND_FORM_CONTROL_PSEUDO_ELEMENTS = [
+	  'checkmark',
+	  'details-content',
+	  'file-selector-button',
+	  'picker',
+	  'picker-icon'
+	];
+
 	// https://developer.mozilla.org/en-US/docs/Web/CSS/Pseudo-elements
 	const PSEUDO_ELEMENTS = [
+	  ...DETAIL_AND_FORM_CONTROL_PSEUDO_ELEMENTS,
 	  'after',
 	  'backdrop',
 	  'before',
@@ -29359,12 +30867,21 @@ function requireScss () {
 	  'first-letter',
 	  'first-line',
 	  'grammar-error',
+	  'highlight',
 	  'marker',
 	  'part',
 	  'placeholder',
+	  'search-text',
 	  'selection',
 	  'slotted',
-	  'spelling-error'
+	  'spelling-error',
+	  'target-text',
+	  'view-transition',
+	  'view-transition-group',
+	  'view-transition-group-children',
+	  'view-transition-image-pair',
+	  'view-transition-old',
+	  'view-transition-new',
 	].sort().reverse();
 
 	const ATTRIBUTES = [
@@ -29375,6 +30892,7 @@ function requireScss () {
 	  'alignment-baseline',
 	  'all',
 	  'anchor-name',
+	  'anchor-scope',
 	  'animation',
 	  'animation-composition',
 	  'animation-delay',
@@ -29747,6 +31265,10 @@ function requireScss () {
 	  'pointer-events',
 	  'position',
 	  'position-anchor',
+	  'position-area',
+	  'position-try',
+	  'position-try-fallbacks',
+	  'position-try-order',
 	  'position-visibility',
 	  'print-color-adjust',
 	  'quotes',
@@ -29865,7 +31387,10 @@ function requireScss () {
 	  'view-timeline-axis',
 	  'view-timeline-inset',
 	  'view-timeline-name',
+	  'view-transition-class',
+	  'view-transition-group',
 	  'view-transition-name',
+	  'view-transition-scope',
 	  'visibility',
 	  'voice-balance',
 	  'voice-duration',
@@ -29889,6 +31414,56 @@ function requireScss () {
 	  'z-index',
 	  'zoom'
 	].sort().reverse();
+
+	const COUNTER_STYLE_DESCRIPTORS = [
+	  'additive-symbols', 'fallback', 'negative', 'pad', 'prefix',
+	  'range', 'speak-as', 'suffix', 'symbols', 'system'
+	];
+
+	const COUNTER_STYLE_AT_RULE = (hljs, modes, { lineComments = false } = {}) => {
+	  const regex = hljs.regex;
+	  const comments = lineComments
+	    ? [ hljs.C_BLOCK_COMMENT_MODE, hljs.C_LINE_COMMENT_MODE ]
+	    : [ hljs.C_BLOCK_COMMENT_MODE ];
+	  const trivia = /(?:[\t\n\f\r ]|\/\*(?:[^*]|\*(?!\/))*\*\/)/;
+	  const ident = SELECTOR_IDENT_RE('[a-zA-Z_\\u0080-\\uffff-]', '[a-zA-Z0-9_\\u0080-\\uffff-]');
+	  const values = [
+	    ...comments,
+	    hljs.QUOTE_STRING_MODE,
+	    hljs.APOS_STRING_MODE,
+	    modes.CSS_NUMBER_MODE,
+	    modes.FUNCTION_DISPATCH
+	  ];
+	  const parameters = {
+	    begin: /\(/,
+	    end: /\)/,
+	    contains: [ ...values, 'self' ]
+	  };
+	  return {
+	    begin: regex.concat(
+	      /@counter-style/,
+	      regex.lookahead(regex.concat(trivia, '+', ident, trivia, '*', /\{/))
+	    ),
+	    beginScope: 'keyword',
+	    end: /\}/,
+	    contains: [
+	      ...comments,
+	      {
+	        begin: [
+	          /(?:^|[\s;{])/,
+	          regex.either(...COUNTER_STYLE_DESCRIPTORS),
+	          regex.lookahead(regex.concat(trivia, '*', /:/))
+	        ],
+	        beginScope: { 2: 'attribute' },
+	        end: /(?=[;}])/,
+	        contains: [ ...values, parameters ]
+	      }
+	    ]
+	  };
+	};
+
+	// some grammars use them all as a single group
+	const PSEUDO_SELECTORS = PSEUDO_CLASSES.concat(PSEUDO_ELEMENTS).sort().reverse();
 
 	/*
 	Language: SCSS
@@ -29921,17 +31496,18 @@ function requireScss () {
 	    contains: [
 	      hljs.C_LINE_COMMENT_MODE,
 	      hljs.C_BLOCK_COMMENT_MODE,
+	      COUNTER_STYLE_AT_RULE(hljs, modes, { lineComments: true }),
 	      // to recognize keyframe 40% etc which are outside the scope of our
 	      // attribute value mode
 	      modes.CSS_NUMBER_MODE,
 	      {
 	        className: 'selector-id',
-	        begin: '#[A-Za-z0-9_-]+',
+	        begin: '#' + SELECTOR_IDENT_RE('[A-Za-z0-9_-]', '[A-Za-z0-9_-]'),
 	        relevance: 0
 	      },
 	      {
 	        className: 'selector-class',
-	        begin: '\\.[A-Za-z0-9_-]+',
+	        begin: '\\.' + SELECTOR_IDENT_RE('[A-Za-z0-9_-]', '[A-Za-z0-9_-]'),
 	        relevance: 0
 	      },
 	      modes.ATTRIBUTE_SELECTOR_MODE,
@@ -29941,6 +31517,7 @@ function requireScss () {
 	        // was there, before, but why?
 	        relevance: 0
 	      },
+	      modes.KEYFRAME_POSITION,
 	      {
 	        className: 'selector-pseudo',
 	        begin: ':(' + PSEUDO_CLASSES$1.join('|') + ')'
@@ -29974,7 +31551,10 @@ function requireScss () {
 	          hljs.QUOTE_STRING_MODE,
 	          hljs.APOS_STRING_MODE,
 	          modes.IMPORTANT,
-	          modes.FUNCTION_DISPATCH
+	          modes.URL_FUNCTION,
+	          modes.FUNCTION_DISPATCH,
+	          // property values only; @media uses its own number mode
+	          modes.CSS_IDENTIFIER
 	        ]
 	      },
 	      // matching these here allows us to treat them more like regular CSS
@@ -29987,6 +31567,7 @@ function requireScss () {
 	          keyword: '@page @font-face'
 	        }
 	      },
+	      SCOPE_AT_RULE(hljs, modes, { lineComments: true }),
 	      {
 	        begin: '@',
 	        end: '[{;]',
@@ -29997,9 +31578,15 @@ function requireScss () {
 	          attribute: MEDIA_FEATURES.join(" ")
 	        },
 	        contains: [
+	          hljs.C_LINE_COMMENT_MODE,
+	          hljs.C_BLOCK_COMMENT_MODE,
 	          {
 	            begin: AT_IDENTIFIER,
 	            className: "keyword"
+	          },
+	          {
+	            match: /\bselector(?=\()/,
+	            scope: 'built_in'
 	          },
 	          {
 	            begin: /[a-z-]+(?=:)/,
@@ -30796,6 +32383,14 @@ function requireSwift () {
 	}
 
 	/**
+	 * @param {RegExp | string } re
+	 * @returns {string}
+	 */
+	function negativeLookahead(re) {
+	  return concat('(?!', re, ')');
+	}
+
+	/**
 	 * @param {...(RegExp | string) } args
 	 * @returns {string}
 	 */
@@ -31194,6 +32789,11 @@ function requireSwift () {
 
 	/** @type LanguageFn */
 	function swift(hljs) {
+	  /**
+	   * Regex for detecting a function call following an identifier.
+	   */
+	  const TRAILING_PAREN_REGEX = /[^\S\r\n]*\(/;
+
 	  const WHITESPACE = {
 	    match: /\s+/,
 	    relevance: 0
@@ -31218,10 +32818,13 @@ function requireSwift () {
 	    ],
 	    className: { 2: "keyword" }
 	  };
-	  const KEYWORD_GUARD = {
-	    // Consume .keyword to prevent highlighting properties and methods as keywords.
-	    match: concat(/\./, either(...keywords)),
-	    relevance: 0
+	  const KEYWORD_PROP_GUARD = {
+	    match: [
+	      /\./,
+	      either(...keywords.map(keywordWrapper)),
+	      negativeLookahead(TRAILING_PAREN_REGEX)
+	    ],
+	    scope: { 2: "property" }
 	  };
 	  const PLAIN_KEYWORDS = keywords
 	    .filter(kw => typeof kw === 'string')
@@ -31248,24 +32851,14 @@ function requireSwift () {
 	  };
 	  const KEYWORD_MODES = [
 	    DOT_KEYWORD,
-	    KEYWORD_GUARD,
+	    KEYWORD_PROP_GUARD,
 	    KEYWORD
 	  ];
 
-	  // https://github.com/apple/swift/tree/main/stdlib/public/core
-	  const BUILT_IN_GUARD = {
-	    // Consume .built_in to prevent highlighting properties and methods.
-	    match: concat(/\./, either(...builtIns)),
-	    relevance: 0
-	  };
 	  const BUILT_IN = {
-	    className: 'built_in',
-	    match: concat(/\b/, either(...builtIns), /(?=\()/)
+	    scope: 'built_in',
+	    match: concat(/\b/, either(...builtIns), lookahead(TRAILING_PAREN_REGEX)),
 	  };
-	  const BUILT_INS = [
-	    BUILT_IN_GUARD,
-	    BUILT_IN
-	  ];
 
 	  // https://docs.swift.org/swift-book/ReferenceManual/LexicalStructure.html#ID418
 	  const OPERATOR_GUARD = {
@@ -31513,7 +33106,7 @@ function requireSwift () {
 	      ...COMMENTS,
 	      REGEXP,
 	      ...KEYWORD_MODES,
-	      ...BUILT_INS,
+	      BUILT_IN,
 	      ...OPERATORS,
 	      NUMBER,
 	      STRING,
@@ -31568,13 +33161,16 @@ function requireSwift () {
 	    endsParent: true,
 	    illegal: /["']/
 	  };
+
+	  const FUNCTION_IDENT = either(QUOTED_IDENTIFIER.match, identifier, operator);
+
 	  // https://docs.swift.org/swift-book/ReferenceManual/Declarations.html#ID362
 	  // https://docs.swift.org/swift-book/documentation/the-swift-programming-language/declarations/#Macro-Declaration
 	  const FUNCTION_OR_MACRO = {
 	    match: [
 	      /(func|macro)/,
 	      /\s+/,
-	      either(QUOTED_IDENTIFIER.match, identifier, operator)
+	      FUNCTION_IDENT,
 	    ],
 	    className: {
 	      1: "keyword",
@@ -31640,7 +33236,7 @@ function requireSwift () {
 
 	  const CLASS_FUNC_DECLARATION = {
 	    match: [
-	      /class\b/,          
+	      /\bclass\b/,          
 	      /\s+/,
 	      /func\b/,
 	      /\s+/,
@@ -31655,7 +33251,7 @@ function requireSwift () {
 
 	  const CLASS_VAR_DECLARATION = {
 	    match: [
-	      /class\b/,
+	      /\bclass\b/,
 	      /\s+/,          
 	      /var\b/, 
 	    ],
@@ -31667,7 +33263,7 @@ function requireSwift () {
 
 	  const TYPE_DECLARATION = {
 	    begin: [
-	      /(struct|protocol|class|extension|enum|actor)/,
+	      /\b(struct|protocol|class|extension|enum|actor)/,
 	      /\s+/,
 	      identifier,
 	      /\s*/,
@@ -31696,6 +33292,48 @@ function requireSwift () {
 	    ]
 	  };
 
+	  function noneOf(list) {
+	    return negativeLookahead(either(...list));
+	  }
+
+	  const METHODS_ONLY = [...keywords, ...builtIns];
+	  const FUNCTION_CALL = {
+	    variants: [
+	      {
+	        match: [
+	          /\./,
+	          FUNCTION_IDENT,
+	          lookahead(TRAILING_PAREN_REGEX)
+	        ],
+	        scope: { 2: "title.function.invoke" }
+	      },
+	      {
+	        match: [
+	          /\./,
+	          FUNCTION_IDENT,
+	          negativeLookahead(TRAILING_PAREN_REGEX)
+	        ],
+	        scope: { 2: "property" }
+	      },
+	      {
+	        scope: "title.function.invoke",
+	        match: concat(
+	          either(/\b/, /#/),
+	          noneOf(METHODS_ONLY.map(x => concat(x, TRAILING_PAREN_REGEX))),
+	          FUNCTION_IDENT,
+	          lookahead(TRAILING_PAREN_REGEX)
+	        )
+	      },
+	      {
+	        scope: "title.function.invoke",
+	        match: concat(
+	          QUOTED_IDENTIFIER.match,
+	          lookahead(TRAILING_PAREN_REGEX)
+	        )
+	      }
+	    ]
+	  };
+
 	  // Add supported submodes to string interpolation.
 	  for (const variant of STRING.variants) {
 	    const interpolation = variant.contains.find(mode => mode.label === "interpol");
@@ -31703,7 +33341,7 @@ function requireSwift () {
 	    interpolation.keywords = KEYWORDS;
 	    const submodes = [
 	      ...KEYWORD_MODES,
-	      ...BUILT_INS,
+	      BUILT_IN,
 	      ...OPERATORS,
 	      NUMBER,
 	      STRING,
@@ -31742,14 +33380,15 @@ function requireSwift () {
 	      },
 	      REGEXP,
 	      ...KEYWORD_MODES,
-	      ...BUILT_INS,
+	      BUILT_IN,
 	      ...OPERATORS,
 	      NUMBER,
 	      STRING,
-	      ...IDENTIFIERS,
 	      ...ATTRIBUTES,
 	      TYPE,
-	      TUPLE
+	      TUPLE,
+	      FUNCTION_CALL,
+	      ...IDENTIFIERS,
 	    ]
 	  };
 	}
@@ -31775,20 +33414,73 @@ function requireYaml () {
 	if (hasRequiredYaml) return yaml_1;
 	hasRequiredYaml = 1;
 	function yaml(hljs) {
+	  const regex = hljs.regex;
 	  const LITERALS = 'true false yes no null';
 
 	  // YAML spec allows non-reserved URI characters in tags.
 	  const URI_CHARACTERS = '[\\w#;/?:@&=+$,.~*\'()[\\]]+';
+
+	  // https://yaml.org/spec/1.2.2/#692-node-anchors and #71-alias-nodes
+	  // An anchor name may hold any non-space character except the flow
+	  // indicators `,[]{}`. Requiring a word character first keeps value-start
+	  // globs (`files: *.log`) as strings.
+	  const ANCHOR_NAME_RE = /\w[^\s,[\]{}]*/;
+
+	  // `&` and `*` are only node properties where a node can start: at the
+	  // start of a line, after `- `, `? ` or `: `, after a flow indicator, or
+	  // after a tag. Elsewhere they are part of a plain scalar (`see *notes`).
+	  // (A callback because grammars may not use look-behind; Safari.)
+	  const NODE_START_BEFORE_RE = /(?:^[ \t]*|[-?:][ \t]+|[[{,][ \t]*|(?:^|\s)!\S*[ \t]+)$/;
+	  const onlyAtNodeStart = (match, response) => {
+	    // Slice first so finding the line break itself is also bounded.
+	    const lookback = match.input.slice(Math.max(0, match.index - 128), match.index);
+	    const lineStart = lookback.lastIndexOf('\n') + 1;
+	    const before = lookback.slice(lineStart);
+	    if (!NODE_START_BEFORE_RE.test(before)) response.ignoreMatch();
+	  };
+
+	  // The bounded KEY run below can also start in the middle of a long plain
+	  // scalar, so a run of key characters longer than the limit that ends in a
+	  // colon would otherwise highlight its trailing slice as a key - a misleading
+	  // suffix scope on invalid YAML. Reject such suffixes: the run of key
+	  // characters ending at this colon (whatever precedes the match plus the
+	  // match's own key characters) must fit inside the 1024-character limit.
+	  // Bounded window probe: T key characters immediately before the match.
+	  // The window is raw text, so leading indentation counts toward the budget
+	  // too - a conservative bias of at most an indent's width near the limit.
+	  // (A callback because grammars may not use look-behind; Safari.)
+	  const KEY_RUN_CHAR_CLASS = '[\\w*@ :()\\./-]';
+	  const runProbes = new Map(); // T -> RegExp; <= 1024 immutable entries, safe to share
+	  const withinImplicitKeyLimit = (match, response) => {
+	    const keyChars = match[0].length - 1; // the match is the key run plus its colon
+	    const T = 1025 - keyChars;
+	    if (match.index < T) return; // not enough room before the match to be too long
+	    let probe = runProbes.get(T);
+	    if (!probe) {
+	      probe = new RegExp('^' + KEY_RUN_CHAR_CLASS + '{' + T + '}$');
+	      runProbes.set(T, probe);
+	    }
+	    if (probe.test(match.input.slice(match.index - T, match.index))) {
+	      response.ignoreMatch();
+	    }
+	  };
 
 	  // Define keys as starting with a word character
 	  // ...containing word chars, spaces, colons, forward-slashes, hyphens and periods
 	  // ...and ending with a colon followed immediately by a space, tab or newline.
 	  // The YAML spec allows for much more than this, but this covers most use-cases.
 	  const KEY = {
-	    className: 'attr',
+	    scope: 'attr',
 	    variants: [
 	      // added brackets support and special char support
-	      { begin: /[\w*@][\w*@ :()\./-]*:(?=[ \t]|$)/ },
+	      // Bounded on purpose: YAML caps an implicit key at 1024 characters
+	      // (spec 1.2.2, sections 7.4.2 and 8.2.2). Unbounded, a long line with no
+	      // key was rescanned to its end from every word - quadratic in the length
+	      // of the line. See #4582.
+	      {
+	        begin: /[\w*@][\w*@ :()\./-]{0,1023}:(?=[ \t]|$)/,
+	        'on:begin': withinImplicitKeyLimit
+	      },
 	      { // double quoted keys - with brackets and special char support
 	        begin: /"[\w*@][\w*@ :()\./-]*":(?=[ \t]|$)/ },
 	      { // single quoted keys - with brackets and special char support
@@ -31899,12 +33591,21 @@ function requireYaml () {
 	      relevance: 10
 	    },
 	    { // multi line string
-	      // Blocks start with a | or > followed by a newline
-	      //
-	      // Indentation of subsequent lines must be the same to
-	      // be considered part of the block
-	      className: 'string',
-	      begin: '[\\|>]([1-9]?[+-])?[ ]*\\n( +)[^ ][^\\n]*\\n(\\2[^\\n]+\\n?)*'
+	      // WHY: blank-line pieces stay non-capturing so \2 is the indent
+	      // group `( +)`. Capturing them would make indent \3 and \2 empty,
+	      // so the block would swallow following keys.
+	      scope: 'string',
+	      begin: regex.concat(
+	        /[\|>]/, // | or > indicator
+	        /([1-9]?[+-])?/, // optional chomp / indent indicator
+	        /(?:[ ]*\n)+/, // header newline plus leading blank lines
+	        /( +)/, // indent of the first content line (\2)
+	        /[^ ][^\n]*\n/, // first non-blank content line
+	        regex.anyNumberOfTimes(regex.concat(
+	          regex.anyNumberOfTimes(/[ ]*\n/), // blank lines between content
+	          /\2[^\n]+\n?/ // same indent; final newline optional
+	        ))
+	      )
 	    },
 	    { // Ruby/Rails erb
 	      begin: '<%[%=-]?',
@@ -31931,13 +33632,15 @@ function requireYaml () {
 	      className: 'type',
 	      begin: '!!' + URI_CHARACTERS
 	    },
-	    { // fragment id &ref
-	      className: 'meta',
-	      begin: '&' + hljs.UNDERSCORE_IDENT_RE + '$'
+	    { // anchor &ref
+	      scope: 'meta',
+	      match: regex.concat('&', ANCHOR_NAME_RE),
+	      'on:begin': onlyAtNodeStart
 	    },
-	    { // fragment reference *ref
-	      className: 'meta',
-	      begin: '\\*' + hljs.UNDERSCORE_IDENT_RE + '$'
+	    { // alias *ref
+	      scope: 'meta',
+	      match: regex.concat(/\*/, ANCHOR_NAME_RE),
+	      'on:begin': onlyAtNodeStart
 	    },
 	    { // array listing
 	      className: 'bullet',
@@ -32197,7 +33900,10 @@ function requireTypescript () {
 	        nextChar === "<" ||
 	        // the , gives away that this is not HTML
 	        // `<T, A extends keyof T, V>`
-	        nextChar === ","
+	        nextChar === "," ||
+	        // the [ gives away that this is a type assertion, not HTML
+	        // `<string[]>`
+	        nextChar === "["
 	        ) {
 	        response.ignoreMatch();
 	        return;
@@ -32377,6 +34083,7 @@ function requireTypescript () {
 	      hljs.C_LINE_COMMENT_MODE
 	    ]
 	  };
+	  const VALUE_START_RE = '(' + hljs.RE_STARTERS_RE + '|\\b(case|return|throw)\\b)\\s*';
 	  const SUBST_INTERNALS = [
 	    hljs.APOS_STRING_MODE,
 	    hljs.QUOTE_STRING_MODE,
@@ -32399,7 +34106,15 @@ function requireTypescript () {
 	      end: /\}/,
 	      keywords: KEYWORDS$1,
 	      contains: [
-	        "self"
+	        "self",
+	        COMMENT,
+	        { match: /\+\+|--/, skip: true }, // a slash after a postfix operator is division
+	        { // A regexp in value position can itself contain // or /*.
+	          begin: regex.concat(VALUE_START_RE, /(?=\/)/),
+	          end: /(?=\S)/,
+	          keywords: 'return throw case',
+	          contains: [COMMENT, hljs.inherit(hljs.REGEXP_MODE, { endsParent: true })]
+	        }
 	      ].concat(SUBST_INTERNALS)
 	    });
 	  const SUBST_AND_COMMENTS = [].concat(COMMENT, SUBST.contains);
@@ -32466,8 +34181,8 @@ function requireTypescript () {
 	    regex.either(
 	      // Hard coded exceptions
 	      /\bJSON/,
-	      // Float32Array, OutT
-	      /\b[A-Z][a-z]+([A-Z][a-z]*|\d)*/,
+	      // Float32Array, OutT, Si18n
+	      /\b[A-Z][a-z]+([A-Z][a-z]*|\d[a-z]+|\d)*/,
 	      // CSSFactory, CSSFactoryT
 	      /\b[A-Z]{2,}([A-Z][a-z]+|\d)+([A-Z][a-z]*)*/,
 	      // FPs, FPsT
@@ -32477,7 +34192,7 @@ function requireTypescript () {
 	      // BLAH
 	      // this will be flagged as a UPPER_CASE_CONSTANT instead
 	    ),
-	    className: "title.class",
+	    scope: "title.class",
 	    keywords: {
 	      _: [
 	        // se we still get relevance credit for JS library classes
@@ -32489,9 +34204,10 @@ function requireTypescript () {
 
 	  const USE_STRICT = {
 	    label: "use_strict",
-	    className: 'meta',
+	    scope: 'meta',
 	    relevance: 10,
-	    begin: /^\s*['"]use (strict|asm)['"]/
+	    // whitespace on the directive's own line only, never across a line break (#4582)
+	    match: /^[^\S\r\n\u2028\u2029]*['"]use (strict|asm)['"]/
 	  };
 
 	  const FUNCTION_DEFINITION = {
@@ -32606,7 +34322,7 @@ function requireTypescript () {
 	    aliases: ['js', 'jsx', 'mjs', 'cjs'],
 	    keywords: KEYWORDS$1,
 	    // this will be extended by TypeScript
-	    exports: { PARAMS_CONTAINS, CLASS_REFERENCE },
+	    exports: { PARAMS_CONTAINS, CLASS_REFERENCE, TEMPLATE_STRING },
 	    illegal: /#(?![$_A-Za-z])/,
 	    contains: [
 	      hljs.SHEBANG({
@@ -32633,7 +34349,7 @@ function requireTypescript () {
 	      },
 	      FUNCTION_VARIABLE,
 	      { // "value" container
-	        begin: '(' + hljs.RE_STARTERS_RE + '|\\b(case|return|throw)\\b)\\s*',
+	        begin: VALUE_START_RE,
 	        keywords: 'return throw case',
 	        relevance: 0,
 	        contains: [
@@ -32808,9 +34524,10 @@ function requireTypescript () {
 	    contains: [ tsLanguage.exports.CLASS_REFERENCE ]
 	  };
 	  const USE_STRICT = {
-	    className: 'meta',
+	    scope: 'meta',
 	    relevance: 10,
-	    begin: /^\s*['"]use strict['"]/
+	    // whitespace on the directive's own line only, never across a line break (#4582)
+	    match: /^[^\S\r\n\u2028\u2029]*['"]use strict['"]/
 	  };
 	  const TS_SPECIFIC_KEYWORDS = [
 	    "type",
@@ -32888,6 +34605,34 @@ function requireTypescript () {
 
 	  const functionDeclaration = tsLanguage.contains.find(m => m.label === "func.def");
 	  functionDeclaration.relevance = 0; // () => {} is more typical in TypeScript
+
+	  // function identity<T>(arg: T): T {}
+	  // the type parameters sit between the name and the params, so the JS
+	  // rule (which expects `(` right after the name) does not match
+	  const TYPE_PARAMETERS = {
+	    begin: /</,
+	    end: />/,
+	    keywords: KEYWORDS$1,
+	    contains: [
+	      // `=>` inside a function type must not close the list
+	      { match: /=>/ },
+	      // nor a `>` inside a string literal type
+	      hljs.APOS_STRING_MODE,
+	      hljs.QUOTE_STRING_MODE,
+	      tsLanguage.exports.TEMPLATE_STRING,
+	      tsLanguage.exports.CLASS_REFERENCE,
+	      'self'
+	    ]
+	  };
+	  functionDeclaration.variants.unshift({
+	    match: [
+	      /function/,
+	      /\s+/,
+	      IDENT_RE$1,
+	      /(?=\s*<)/
+	    ]
+	  });
+	  functionDeclaration.contains.unshift(TYPE_PARAMETERS);
 
 	  Object.assign(tsLanguage, {
 	    name: 'TypeScript',
@@ -36150,7 +37895,7 @@ function doRedo() {
  */
 function redoCommand() {
     let commandAdapter = (state, dispatch, view) => {
-        let result = redo$1(state, dispatch, view);
+        let result = redo$1(state, dispatch);
         if (result && dispatch) {
             stateChanged(view);
         }
@@ -36912,6 +38657,30 @@ function addRowCommand(direction) {
 }
 
 /**
+ * Return one transaction on `state` that has all the steps `build` applies, with the selection
+ * restored to where it was, mapped through those steps.
+ *
+ * `build` runs against a scratch copy of the state, where it can move the selection and apply
+ * any number of transactions. Combining them keeps the undo history to a single event that
+ * starts and ends with the user's selection, rather than the scratch selections.
+ *
+ * @ignore
+ * @param {EditorState} state   The state to build the transaction on.
+ * @param {function(function(): EditorState, function(Transaction))} build  Receives a function returning the scratch state and a dispatch function to apply a transaction to it.
+ * @returns {Transaction}
+ */
+function _singleTransaction(state, build) {
+    let scratch = state;
+    const tr = state.tr;
+    const apply = (t) => {
+        scratch = scratch.apply(t);
+        t.steps.forEach((step) => tr.step(step));
+    };
+    build(() => scratch, apply);
+    const {anchor, head} = state.selection;
+    return tr.setSelection(TextSelection.create(tr.doc, tr.mapping.map(anchor), tr.mapping.map(head)));
+}
+/**
  * Add a column before or after the current selection, whether it's in the header or body.
  * 
  * In MarkupEditor, the header is always colspanned fully, so we need to merge the headers if adding 
@@ -36932,27 +38701,18 @@ function addColCommand(direction) {
     const commandAdapter = (viewState, dispatch, view) => {
         let state = view?.state ?? viewState;
         if (!isTableSelected(state)) return false;
-        const startSelection = new TextSelection(state.selection.$anchor, state.selection.$head);
         const wasColspannedHeader = _hasColspannedHeader(state);
-        let offset = 0;
-        if (direction === 'BEFORE') {
-            addColumnBefore(state, (tr) => { state = state.apply(tr); });
-            offset = 4;  // An empty cell
-        } else {
-            addColumnAfter(state, (tr) => { state = state.apply(tr); });
-        }        // Re-merge only a colspanned caption header that this add just split into two cells.
-        // A genuine per-column header must not be merged -- it should just gain one more cell.
-        if (wasColspannedHeader) {
-            _mergeHeaders(state, (tr) => { state = state.apply(tr); });
-        }
-        if (dispatch) {
-            const $anchor = state.tr.doc.resolve(startSelection.from + offset);
-            const $head = state.tr.doc.resolve(startSelection.to + offset);
-            const selection = new TextSelection($anchor, $head);
-            const transaction = state.tr.setSelection(selection);
-            state = state.apply(transaction);
-            view.updateState(state);
-        }
+        const tr = _singleTransaction(state, (current, apply) => {
+            if (direction === 'BEFORE') {
+                addColumnBefore(current(), apply);
+            } else {
+                addColumnAfter(current(), apply);
+            }            // Re-merge only a colspanned caption header that this add just split into two cells.
+            // A genuine per-column header must not be merged -- it should just gain one more cell.
+            if (wasColspannedHeader) {
+                _mergeHeaders(current(), apply);
+            }        });
+        if (dispatch) view.updateState(state.apply(tr));
 
         return true;
     };
@@ -36979,36 +38739,16 @@ function addHeaderCommand(colspan = true) {
     const commandAdapter = (viewState, dispatch, view) => {
         let state = view?.state ?? viewState;
         if (!isTableSelected(state)) return false;
-        const nodeTypes = state.schema.nodes;
-        const startSelection = new TextSelection(state.selection.$anchor, state.selection.$head);
-        _selectInFirstCell(state, (tr) => { state = state.apply(tr); });
-        addRowBefore(state, (tr) => { state = state.apply(tr); });
-        _selectInFirstCell(state, (tr) => { state = state.apply(tr); });
-        toggleHeaderRow(state, (tr) => { state = state.apply(tr); });
-        if (colspan) {
-            _mergeHeaders(state, (tr) => { state = state.apply(tr); });
-        }        _propagateColumnAlign(state, (tr) => { state = state.apply(tr); });
-
-        if (dispatch) {
-            // At this point, the state.selection is in the new header row we just added. By definition, 
-            // the header is placed before the original selection, so we can add its size to the 
-            // selection to restore the selection to where it was before.
-            let tableAttributes = _getTableAttributes(state);
-            let headerSize;
-            state.tr.doc.nodesBetween(tableAttributes.from, tableAttributes.to, (node) => {
-                if (!headerSize && (node.type == nodeTypes.table_row)) {
-                    headerSize = node.nodeSize;
-                    return false;
-                }
-                return (node.type == nodeTypes.table);  // We only want to recurse over table
-            });
-            const $anchor = state.tr.doc.resolve(startSelection.from + headerSize);
-            const $head = state.tr.doc.resolve(startSelection.to + headerSize);
-            const selection = new TextSelection($anchor, $head);
-            const transaction = state.tr.setSelection(selection);
-            state = state.apply(transaction);
-            view.updateState(state);
-        }
+        const tr = _singleTransaction(state, (current, apply) => {
+            _selectInFirstCell(current(), apply);
+            addRowBefore(current(), apply);
+            _selectInFirstCell(current(), apply);
+            toggleHeaderRow(current(), apply);
+            if (colspan) {
+                _mergeHeaders(current(), apply);
+            }            _propagateColumnAlign(current(), apply);
+        });
+        if (dispatch) view.updateState(state.apply(tr));
 
         return true;
     };
@@ -37024,7 +38764,7 @@ function deleteTableArea(area) {
     if (!_tableSelected()) return;
     const view = activeView();
     let command = deleteTableAreaCommand(area);
-    let result = command(view.state, view.dispatch, view);
+    let result = command(view.state, view.dispatch);
     view.focus();
     stateChanged(view);
     return result;
@@ -37207,7 +38947,7 @@ function justifyColumn(align) {
     if (_tableSelected()) {
         const view = activeView();
         let command = justifyColumnCommand(align);
-        let result = command(view.state, view.dispatch, view);
+        let result = command(view.state, view.dispatch);
         stateChanged(view);
         view.focus();
         return result;
@@ -37320,28 +39060,17 @@ function setBorderCommand(border) {
         });
         if (!table) return false;
         if (dispatch) {
-            switch (border) {
-                case 'outer':
-                    table.attrs.class = 'bordered-table-outer';
-                    break;
-                case 'header':
-                    table.attrs.class = 'bordered-table-header';
-                    break;
-                case 'cell':
-                    table.attrs.class = 'bordered-table-cell';
-                    break;
-                case 'none':
-                    table.attrs.class = 'bordered-table-none';
-                    break;
-                default:
-                    table.attrs.class = 'bordered-table-cell';
-                    break;
-            }            // At this point, the state.selection is in the new header row we just added. By definition, 
-            // the header is placed before the original selection, so we can add its size to the 
-            // selection to restore the selection to where it was before.
-             const transaction = view.state.tr
+            const classes = {
+                outer: 'bordered-table-outer',
+                header: 'bordered-table-header',
+                cell: 'bordered-table-cell',
+                none: 'bordered-table-none'
+            };
+            // Copy the attrs, because mutating the node's own object leaves history nothing to restore.
+            const attrs = {...table.attrs, class: classes[border] ?? classes.cell};
+            const transaction = view.state.tr
                 .setMeta("bordered-table", {border: border, fromPos: fromPos, toPos: toPos})
-                .setNodeMarkup(fromPos, table.type, table.attrs);
+                .setNodeMarkup(fromPos, table.type, attrs);
             view.dispatch(transaction);
         }
 
@@ -38243,6 +39972,7 @@ class DropCursorView {
         });
     }
     destroy() {
+        this.setCursor(null);
         this.handlers.forEach(({ name, handler }) => this.editorView.dom.removeEventListener(name, handler));
     }
     update(editorView, prevState) {
@@ -38681,14 +40411,14 @@ class SearchQuery {
         let marks = $from.marksAcross(state.doc.resolve(result.to));
         let ranges = [];
         let frag = Fragment.empty, pos = result.from, { match } = result;
-        let groups = match ? getGroupIndices(match) : [[0, result.to - result.from]];
+        let [groups, groupBase] = match ? [getGroupIndices(match), result.matchStart] : [[[0, result.to - result.from]], result.from];
         let replParts = parseReplacement(this.unquote(this.replace)), groupSpan;
         for (let part of replParts) {
             if (typeof part == "string") { // Replacement text
                 frag = frag.addToEnd(state.schema.text(part, marks));
             }
             else if (groupSpan = groups[part.group]) {
-                let from = result.matchStart + groupSpan[0], to = result.matchStart + groupSpan[1];
+                let from = groupBase + groupSpan[0], to = groupBase + groupSpan[1];
                 if (part.copy) { // Copied content
                     frag = frag.append(state.doc.slice(from, to).content);
                 }
@@ -38761,7 +40491,8 @@ class RegExpQuery {
                 if (!next)
                     break;
                 match = next;
-                off = next.index + 1;
+                // A Unicode regexp can match before lastIndex when it falls inside a surrogate pair.
+                off = Math.max(off, next.index) + 1;
             }
             return match ? { from: start + match.index, to: start + match.index + match[0].length, match, matchStart: start } : null;
         });
@@ -41582,9 +43313,11 @@ class InputRule {
     Or a it can be a function, which will be called with the match
     array produced by
     [`RegExp.exec`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp/exec),
-    as well as the start and end of the matched range, and which can
-    return a [transaction](https://prosemirror.net/docs/ref/#state.Transaction) that describes the
-    rule's effect, or null to indicate the input was not handled.
+    as well as the start and end of the matched range and the text
+    that was typed to trigger the rule (which won't be in the
+    document yet), and which can return a
+    [transaction](https://prosemirror.net/docs/ref/#state.Transaction) that describes the rule's
+    effect or null to indicate the input was not handled.
     */
     constructor(
     /**
@@ -41653,11 +43386,13 @@ function inputRules({ rules }) {
 function run(view, from, to, text, rules, plugin) {
     if (view.composing)
         return false;
-    let state = view.state, $from = state.doc.resolve(from);
+    let state = view.state, $from = state.doc.resolve(from), sel = view.state.selection;
     let textBefore = $from.parent.textBetween(Math.max(0, $from.parentOffset - MAX_MATCH), $from.parentOffset, null, "\ufffc") + text;
+    let marks = (from == sel.from && to == sel.to && view.state.storedMarks) ||
+        (from == to ? $from.marks() : $from.marksAcross(state.doc.resolve(to)) || []);
     for (let i = 0; i < rules.length; i++) {
         let rule = rules[i];
-        if (!rule.inCodeMark && $from.marks().some(m => m.type.spec.code))
+        if (!rule.inCodeMark && marks.some(m => m.type.spec.code))
             continue;
         if ($from.parent.type.spec.code) {
             if (!rule.inCode)
@@ -41679,7 +43414,7 @@ function run(view, from, to, text, rules, plugin) {
             if (hasMark)
                 continue;
         }
-        let tr = rule.handler(state, match, startPos, to);
+        let tr = rule.handler(state, match, startPos, to, text);
         if (!tr)
             continue;
         if (rule.undoable)
@@ -41742,24 +43477,17 @@ new InputRule(/(?:^|[\s\{\[\(\<'"\u2018\u201C])(')$/, "‘", { inCodeMark: false
 */
 new InputRule(/'$/, "’", { inCodeMark: false });
 
-/**
-Build an input rule for automatically wrapping a textblock when a
-given string is typed. The `regexp` argument is
-directly passed through to the `InputRule` constructor. You'll
-probably want the regexp to start with `^`, so that the pattern can
-only occur at the start of a textblock.
-
-`nodeType` is the type of node to wrap in. If it needs attributes,
-you can either pass them directly, or pass a function that will
-compute them from the regular expression match.
-
-By default, if there's a node with the same type above the newly
-wrapped node, the rule will try to [join](https://prosemirror.net/docs/ref/#transform.Transform.join) those
-two nodes. You can pass a join predicate, which takes a regular
-expression match and the node before the wrapped node, and can
-return a boolean to indicate whether a join should happen.
-*/
-function wrappingInputRule(regexp, nodeType, getAttrs = null, joinPredicate) {
+function wrappingInputRule(regexp, arg2, getAttrs, joinPredicate) {
+    let options, nodeType;
+    if (arg2 instanceof NodeType$1) {
+        nodeType = arg2;
+    }
+    else {
+        options = arg2;
+        nodeType = arg2.nodeType;
+        getAttrs = arg2.getAttrs;
+        joinPredicate = arg2.joinPredicate;
+    }
     return new InputRule(regexp, (state, match, start, end) => {
         let attrs = getAttrs instanceof Function ? getAttrs(match) : getAttrs;
         let tr = state.tr.delete(start, end);
@@ -41772,17 +43500,18 @@ function wrappingInputRule(regexp, nodeType, getAttrs = null, joinPredicate) {
             (!joinPredicate || joinPredicate(match, before)))
             tr.join(start - 1);
         return tr;
-    });
+    }, options);
 }
-/**
-Build an input rule that changes the type of a textblock when the
-matched text is typed into it. You'll usually want to start your
-regexp with `^` to that it is only matched at the start of a
-textblock. The optional `getAttrs` parameter can be used to compute
-the new node's attributes, and works the same as in the
-`wrappingInputRule` function.
-*/
-function textblockTypeInputRule(regexp, nodeType, getAttrs = null) {
+function textblockTypeInputRule(regexp, arg2, getAttrs) {
+    let options, nodeType;
+    if (arg2 instanceof NodeType$1) {
+        nodeType = arg2;
+    }
+    else {
+        options = arg2;
+        nodeType = arg2.nodeType;
+        getAttrs = arg2.getAttrs;
+    }
     return new InputRule(regexp, (state, match, start, end) => {
         let $start = state.doc.resolve(start);
         let attrs = getAttrs instanceof Function ? getAttrs(match) : getAttrs;
@@ -41791,7 +43520,7 @@ function textblockTypeInputRule(regexp, nodeType, getAttrs = null) {
         return state.tr
             .delete(start, end)
             .setBlockType(start, start, nodeType, attrs);
-    });
+    }, options);
 }
 
 /* eslint no-cond-assign: 0 */
@@ -44248,4 +45977,4 @@ class MarkupEditorElement extends HTMLElement {
 // Let the browser know about the custom element
 customElements.define('markup-editor', MarkupEditorElement);
 
-export { AllSelection, ContentMatch, DOMParser, DOMSerializer, Decoration, DecorationSet, EditorState, EditorView, Fragment, MU, Mark, MarkType, Node$1 as Node, NodeRange, NodeSelection, NodeType$1 as NodeType, Plugin, PluginKey, ReplaceError, ResolvedPos, Schema, Selection, SelectionRange, Slice, TextSelection, Transaction, __endComposition, __parseFromClipboard, loadPlugins };
+export { AllSelection, ContentMatch, DOMParser, DOMSerializer, Decoration, DecorationSet, EditorState, EditorView, Fragment, MU, Mark, MarkType, Node$1 as Node, NodeRange, NodeSelection, NodeType$1 as NodeType, Plugin, PluginKey, ReplaceError, ResolvedPos, Schema, Selection, SelectionRange, Slice, TextSelection, Transaction, ValidationError, __endComposition, __parseFromClipboard, loadPlugins };
