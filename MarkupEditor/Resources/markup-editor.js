@@ -36990,7 +36990,7 @@ function indentCommand() {
                     let wrappers = findWrapping(range, blockquote, node.attrs);
                     if (wrappers) {
                         willWrap = true;
-                        let parentsInSelection = [];
+                        let parentsInSelection;
                         let allParents = parents($start, null, 1);
                         // If we are wrapping a list, then track parents to skip
                         if (nodeIsList) {
@@ -41094,9 +41094,8 @@ class DropdownSubmenu {
         });
     });
     function update(state) {
-      let enabled = true;
       if (options.enable) {
-        enabled = options.enable(state) || false;
+        const enabled = options.enable(state) || false;
         setClass(label, this.prefix + "-disabled", !enabled);
       }
       let inner = items.update(state);
@@ -42374,9 +42373,8 @@ class TableCreateSubmenu {
     });
     function update(state) {
       resetSize();
-      let enabled = true;
       if (options.enable) {
-        enabled = options.enable(state) || false;
+        const enabled = options.enable(state) || false;
         setClass(label, this.prefix + "-disabled", !enabled);
       }
       let inner = items.update(state);

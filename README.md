@@ -404,6 +404,10 @@ The MacOS and Mac Catalyst toolbars have the same contents and functionality, ex
 
 The main entry point for the MacOS SwiftUI demo is in SharedDemo/DemoApp (whereas it is in AppDelegate for Mac Catalyst and iOS). You can run the SimplestContentView, CustomContentView, and DivsContentView by modifying DemoApp. The SearchableContentView is not available on MacOS, because its purpose is to demonstrate how to integrate a search bar with the MarkupToolbar. On MacOS, the search bar is available as part of the standard [markupeditor-base project](https://github.com/stevengharris/markupeditor-base) toolbar and can be turned off using ToolbarConfig if needed.
 
+## MarkupEditor App
+
+For a production macOS application built on this Swift MarkupEditor library, see [markupeditor.app](https://markupeditor.app/). That MarkupEditor app is a WYSIWYG editor for Markdown. Its full source, along with notarized, packaged releases, is available on [GitHub](https://github.com/stevengharris/MarkupEditorApp).
+
 ## Status
 
 The current version is feature-complete and although not identified as a 1.0 release, has been used in multiple projects.
