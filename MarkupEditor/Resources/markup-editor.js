@@ -35152,13 +35152,13 @@ function searchIsActive() { return activeSearcher().isActive }
 /**
  * Handle pressing Enter.
  * 
- * Where Enter is bound in keymap.js, we chain `handleEnter` with `splitListItem`.
+ * Where Enter is bound in keymap.js, we chain `handleEnter` with `listEnterCommand`.
  * 
  * The logic for handling Enter is entirely MarkupEditor-specific, so is exported from here but imported in keymap.js.
  * We only need to report stateChanged when not in search mode.
  * 
  * @ignore
- * @returns {boolean}    Value is false if subsequent commands (like splitListItem) should execute;
+ * @returns {boolean}    Value is false if subsequent commands (like listEnterCommand) should execute;
  *                  else true if execution should stop here (like when search is active)
  */
 function handleEnter() {
@@ -35169,6 +35169,34 @@ function handleEnter() {
     }
     stateChanged(view);
     return false;
+}
+
+/**
+ * With the cursor at the start of a non-first paragraph in a list item, split the item
+ * before that paragraph. `splitListItem` would split the paragraph itself, leaving an
+ * empty one behind.
+ * 
+ * @ignore
+ */
+function _splitListItemBeforeParagraph(state, dispatch) {
+    const {$from, empty} = state.selection;
+    const paragraph = $from.parent;
+    if (!empty || $from.parentOffset > 0 || paragraph.type !== state.schema.nodes.paragraph) return false
+    if (paragraph.content.size === 0) return false
+    if ($from.node(-1).type !== state.schema.nodes.list_item || $from.index(-1) === 0) return false
+    const pos = $from.before();
+    if (!canSplit(state.doc, pos)) return false
+    if (dispatch) dispatch(state.tr.split(pos).scrollIntoView());
+    return true
+}
+
+/**
+ * Return the command that Enter runs to split a list item.
+ * 
+ * @ignore
+ */
+function listEnterCommand() {
+    return chainCommands(_splitListItemBeforeParagraph, splitListItem(schema.nodes.list_item))
 }
 
 /**
@@ -37911,12 +37939,11 @@ function redoCommand() {
 function testBlockquoteEnter() {
 }
 /**
- * For testing purposes, invoke the splitCommand programmatically.
+ * For testing purposes, invoke the list Enter command programmatically.
  */
 function testListEnter() {
     const view = activeView();
-    const splitCommand = splitListItem(schema.nodes.list_item);
-    splitCommand(view.state, view.dispatch);
+    listEnterCommand()(view.state, view.dispatch);
 }
 /**
  * For testing purposes, invoke extractContents() on the selected range
@@ -43754,10 +43781,10 @@ function buildKeymap(config, schema) {
     // We need to know when Enter is pressed, so we can identify a change on the Swift side.
     // In ProseMirror, empty paragraphs don't change the doc until they contain something, 
     // so we don't get a notification until something is put in the paragraph. By chaining 
-    // the handleEnter with splitListItem that is bound to Enter here, it always executes, 
-    // but splitListItem will also execute, as will anything else beyond it in the chain 
-    // if splitListItem returns false (i.e., it doesn't really split the list).
-    bind("Enter", chainCommands(handleEnter, codeFenceCommand(schema, config), splitListItem(schema.nodes.list_item)));
+    // the handleEnter with listEnterCommand that is bound to Enter here, it always executes, 
+    // but listEnterCommand will also execute, as will anything else beyond it in the chain 
+    // if listEnterCommand returns false (i.e., it doesn't really split the list).
+    bind("Enter", chainCommands(handleEnter, codeFenceCommand(schema, config), listEnterCommand()));
     // The MarkupEditor handles Shift-Enter as searchBackward when search is active.
     bind("Shift-Enter", handleShiftEnter);
     // The MarkupEditor needs to be notified of state changes on Delete, like Backspace
