@@ -27,7 +27,8 @@ class PasteImage: MarkupDelegate {
     var htmlTest: HtmlTest!
     var action: (@MainActor (MarkupWKWebView) async throws -> String?)!
     var continuation: CheckedContinuation<Bool, Never>?
-    var imageLoadedContinuation: CheckedContinuation<Bool, Never>?
+    /// Buffers `markupImageAdded`, which can arrive before `paste` starts waiting for it
+    let imageAdded = AsyncStream.makeStream(of: Void.self)
 
     /// Once-per test initialization, which is frankly ridiculous, but there is no way to do a once-per-suite initialization
     init() async throws {
@@ -57,18 +58,15 @@ class PasteImage: MarkupDelegate {
 #else
         await webview.pasteImage(NSImage(systemSymbolName: "calendar", accessibilityDescription: "calendar"))
 #endif
-        _ = await withCheckedContinuation { continuation in
-            self.imageLoadedContinuation = continuation
-            webview.getTestHtml(sel: "|") { html in
-                if let imageFileName = self.imageFilename(in: html) {
-                    #expect(webview.resourceExists(imageFileName))
-                } else {
-                    #expect(Bool(false))
-                }
-                // For undo/redo to work, we need to reassign, but this makes HtmlTest non-sendable
-                //self.htmlTest.endHtml = html ?? self.htmlTest.startHtml
-            }
+        for await _ in imageAdded.stream { break }
+        let html = await webview.getTestHtml(sel: "|")
+        if let imageFileName = imageFilename(in: html) {
+            #expect(webview.resourceExists(imageFileName))
+        } else {
+            #expect(Bool(false))
         }
+        // For undo/redo to work, we need to reassign, but this makes HtmlTest non-sendable
+        //self.htmlTest.endHtml = html ?? self.htmlTest.startHtml
         return htmlTest.endHtml
     }
 
@@ -79,8 +77,7 @@ class PasteImage: MarkupDelegate {
     }
 
     func markupImageAdded(url: URL) {
-        imageLoadedContinuation?.resume(returning: true)
-        imageLoadedContinuation = nil
+        imageAdded.continuation.yield()
     }
     
     func imageFilename(in tag: String?) -> String? {
